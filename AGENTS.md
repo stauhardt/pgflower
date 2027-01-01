@@ -13,6 +13,10 @@ navigation tree, guided wizard, themeable colors, pure American English.
 
 Module: `github.com/stauhardt/pgflower` · Go 1.25 · binary: `pgflower`.
 
+Provenance: fork of `ander0code/pgflow`, reworked and enhanced with the help
+of AI coding agents under the direction of the fork's owner — see README →
+"Provenance & credits".
+
 ## Mental model (the flow)
 
 ```

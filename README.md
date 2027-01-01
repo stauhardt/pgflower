@@ -25,6 +25,19 @@
  ↑↓ navigate · enter open · w wizard · b backup · r restore · ? help · q quit
 ```
 
+## Provenance & credits
+
+**pgflower is a fork of [pgflow](https://github.com/ander0code/pgflow) by
+[ander0code](https://github.com/ander0code)** (MIT licensed) — the original
+concept, code base and TUI design are his.
+
+This fork was **reworked and significantly enhanced with the help of AI
+coding agents** (Mistral Vibe, with sub-agents), under the direction and
+design decisions of the fork's owner (@stauhardt): the server-centric model,
+the navigation tree, the guided wizard, the JSON configuration, the theme
+engine and the full English translation were created in human–AI
+collaboration. All changes remain under the same MIT license.
+
 ## What changed vs. pgflow
 
 - **Pure American English** — all UI labels, error messages, comments and docs

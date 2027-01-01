@@ -1,176 +1,124 @@
 package config
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestDefault(t *testing.T) {
-	c := Default()
-	if c.Local.Host == "" || c.Local.Port == "" || c.Local.User == "" {
-		t.Fatalf("Default missing local fields: %+v", c.Local)
-	}
-	if c.ProdSSH != "" {
-		t.Fatalf("ProdSSH should default to empty, got %q", c.ProdSSH)
-	}
-	if c.BackupDir == "" {
-		t.Fatalf("BackupDir should default")
-	}
-}
-
-func TestLoad_MissingFile_ReturnsDefaults(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	c := Load()
-	if c.Local.Host == "" {
-		t.Fatal("expected defaults")
-	}
-}
-
-func TestLoad_ParsesShellFormat(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	content := `
-# comment
-PGFLOW_LOCAL_HOST="myhost"
-PGFLOW_LOCAL_PORT="5433"
-PGFLOW_LOCAL_USER="alice"
-PGFLOW_LOCAL_PASS="hunter2"
-PGFLOW_PROD_SSH="prodalias"
-PGFLOW_PROD_HOST="localhost"
-PGFLOW_PROD_PORT="5433"
-PGFLOW_PROD_USER="bob"
-PGFLOW_PROD_PASS=""
-PGFLOW_BACKUP_DIR="~/my-backups"
-`
-	if err := os.WriteFile(filepath.Join(dir, ".pgflow.conf"), []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	c := Load()
-	if c.Local.Host != "myhost" {
-		t.Errorf("Local.Host = %q", c.Local.Host)
-	}
-	if c.Local.Pass != "hunter2" {
-		t.Errorf("Local.Pass = %q", c.Local.Pass)
-	}
-	if c.BackupDir != filepath.Join(dir, "my-backups") {
-		t.Errorf("BackupDir = %q, expected ~/my-backups expanded", c.BackupDir)
-	}
-}
-
-// TestSave_EscapesQuotes verifies that a password containing " is safely
-// round-tripped and cannot break out of the quoted shell format.
-func TestSave_EscapesQuotes(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	c := Default()
-	c.Local.Pass = `evil"value`
-
-	if err := c.Save(); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	c2 := Load()
-	if c2.Local.Pass != `evil"value` {
-		t.Fatalf("password not preserved across roundtrip: got %q", c2.Local.Pass)
-	}
-}
-
-func TestSave_RejectsNewlinesInValues(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	c := Default()
-	c.Local.Pass = "line1\nline2"
-
-	if err := c.Save(); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	// Newlines collapse to "" so the file structure stays valid.
-	c2 := Load()
-	if strings.Contains(c2.Local.Pass, "\n") {
-		t.Fatalf("password should not contain newlines after roundtrip: %q", c2.Local.Pass)
-	}
-}
-
-func TestSave_AppliesMode0600(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	c := Default()
-	if err := c.Save(); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	fi, err := os.Stat(filepath.Join(dir, ".pgflow.conf"))
+func TestParseURIFull(t *testing.T) {
+	c, err := ParseURI("postgres://alice:s3cret@db.example.com:5433/mydb")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		t.Errorf("config file mode = %o, want 0o600 (no world-readable)", perm)
+	if c.Host != "db.example.com" || c.Port != "5433" || c.User != "alice" || c.Pass != "s3cret" {
+		t.Fatalf("unexpected conn: %+v", c)
 	}
 }
 
-func TestSave_ReappliesMode_OnPreExistingFile(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("USERPROFILE", dir)
-
-	// Pre-create with looser permissions (legacy install).
-	path := filepath.Join(dir, ".pgflow.conf")
-	if err := os.WriteFile(path, []byte(`PGFLOW_LOCAL_HOST="x"`), 0o644); err != nil {
-		t.Fatal(err)
+func TestParseURISchemePostgresql(t *testing.T) {
+	c, err := ParseURI("postgresql://bob@host.internal/mydb")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-
-	if err := Default().Save(); err != nil {
-		t.Fatalf("Save: %v", err)
+	if c.Host != "host.internal" || c.User != "bob" {
+		t.Fatalf("unexpected conn: %+v", c)
 	}
-	fi, _ := os.Stat(path)
-	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-		t.Errorf("mode after Save = %o, want 0o600", perm)
+	if c.Port != "5432" {
+		t.Fatalf("default port expected, got %q", c.Port)
+	}
+}
+
+func TestParseURIDefaults(t *testing.T) {
+	c, err := ParseURI("postgres://localhost")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Host != "localhost" || c.Port != "5432" || c.User != "postgres" || c.Pass != "" {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+}
+
+func TestParseURIErrors(t *testing.T) {
+	for _, uri := range []string{
+		"",
+		"http://example.com/db",
+		"postgres://host:badport/db",
+	} {
+		if _, err := ParseURI(uri); err == nil {
+			t.Fatalf("expected error for %q", uri)
+		}
+	}
+}
+
+func TestParseURIEmptyHostFallsBackToDefaults(t *testing.T) {
+	c, err := ParseURI("postgres://")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Host != "localhost" || c.Port != "5432" {
+		t.Fatalf("unexpected fallback: %+v", c)
+	}
+}
+
+func TestServerConnFields(t *testing.T) {
+	s := Server{Name: "local", Host: "", Port: "", User: ""}
+	c, err := s.Conn()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Host != "localhost" || c.Port != "5432" || c.User != "postgres" {
+		t.Fatalf("defaults not applied: %+v", c)
+	}
+}
+
+func TestServerConnURIPriority(t *testing.T) {
+	s := Server{Name: "x", URI: "postgres://u@h:5433/d", Host: "ignored", Port: "1"}
+	c, err := s.Conn()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if c.Host != "h" || c.Port != "5433" || c.User != "u" {
+		t.Fatalf("URI should win over fields: %+v", c)
+	}
+}
+
+func TestServerLabel(t *testing.T) {
+	s := Server{Name: "local", Host: "localhost", Port: "5432"}
+	if got := s.Label(); got != "localhost:5432" {
+		t.Fatalf("unexpected label %q", got)
+	}
+}
+
+func TestThemeDefaultsFillEmpty(t *testing.T) {
+	tm := Theme{Primary: "#123456"}
+	got := tm.withDefaults()
+	if got.Primary != "#123456" {
+		t.Fatalf("configured color overwritten: %q", got.Primary)
+	}
+	d := DefaultTheme()
+	if got.Accent != d.Accent || got.Error != d.Error || got.Cyan != d.Cyan {
+		t.Fatalf("empty fields not defaulted: %+v", got)
 	}
 }
 
 func TestExpandHome(t *testing.T) {
-	home, _ := os.UserHomeDir()
-	cases := map[string]string{
-		"~":          home,
-		"~/x":        filepath.Join(home, "x"),
-		"$HOME/x":    filepath.Join(home, "x"),
-		"${HOME}/x":  filepath.Join(home, "x"),
-		"/abs/path":  "/abs/path",
-		"relative/x": "relative/x",
+	if got := ExpandHome("~/x"); strings.HasPrefix(got, "~") {
+		t.Fatalf("home not expanded: %q", got)
 	}
-	for in, want := range cases {
-		if got := expandHome(in); got != want {
-			t.Errorf("expandHome(%q) = %q, want %q", in, got, want)
-		}
+	if got := ExpandHome("/abs/path"); got != "/abs/path" {
+		t.Fatalf("absolute path changed: %q", got)
 	}
 }
 
-func TestStripValue(t *testing.T) {
-	cases := map[string]string{
-		`"hello"`:     "hello",
-		`"he\"llo"`:   `he"llo`,
-		`"he\\llo"`:   `he\llo`,
-		`'single'`:    "single",
-		`plain`:       "plain",
-		`"with # OK"`: "with # OK", // # inside double quotes is literal
-		`bare # tail`: "bare",
-		`""`:          "",
+func TestDefaultConfig(t *testing.T) {
+	c := Default()
+	if len(c.Servers) == 0 {
+		t.Fatal("default config should have at least one server")
 	}
-	for in, want := range cases {
-		if got := stripValue(in); got != want {
-			t.Errorf("stripValue(%q) = %q, want %q", in, got, want)
-		}
+	if c.BackupDir == "" {
+		t.Fatal("default backup dir empty")
+	}
+	if c.Theme.Primary == "" {
+		t.Fatal("default theme empty")
 	}
 }

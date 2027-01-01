@@ -8,7 +8,7 @@
 //
 // Ensure reaps any previous tunnel subprocess that has not yet been waited
 // on (both when the previous one is still tracked and when the dial loop
-// times out on a new one), so a crashed or restarted pgflow cannot leak ssh
+// times out on a new one), so a crashed or restarted pgflower cannot leak ssh
 // processes. The alias is validated against an allowlist before being
 // passed to ssh.
 package tunnel
@@ -20,8 +20,6 @@ import (
 	"os/exec"
 	"sync"
 	"time"
-
-	"github.com/ander0code/pgflow/internal/config"
 )
 
 var (
@@ -54,35 +52,36 @@ func IsUp(host, port string) bool {
 	return true
 }
 
-// Ensure makes sure the prod tunnel is up, opening it via the SSH alias if the
-// local end isn't already listening. Returns true if it opened a new tunnel.
+// Ensure makes sure the tunnel to host:port is up, opening it via the SSH
+// alias if the local end isn't already listening. Returns true if it opened a
+// new tunnel.
 //
 // The tunnel is tracked as a Go subprocess (current) so Close can reap it by
 // PID, with no shell or `pkill` involved. Cross-platform: works on Unix and
 // Windows OpenSSH alike.
 //
 // The alias is validated against a strict allowlist so a misconfigured
-// ~/.pgflow.conf (or a shared dotfiles repo) cannot smuggle ssh options
+// ~/.pgflower.json (or a shared dotfiles repo) cannot smuggle ssh options
 // (e.g. "-oProxyCommand=touch /tmp/pwned") that ssh would otherwise parse
 // from its own argv.
-func Ensure(c *config.Config) (opened bool, err error) {
+func Ensure(host, port, alias string) (opened bool, err error) {
 	// Phase 1 (under lock): validate, take a decision, and capture any
 	// previous cmd that needs reaping. We deliberately do NOT call
 	// cmd.Wait() here — that can block for an arbitrary time while the
 	// OS reaps the ssh process, and the TUI is waiting on us.
 	currentMu.Lock()
 
-	if IsUp(c.Prod.Host, c.Prod.Port) {
+	if IsUp(host, port) {
 		currentMu.Unlock()
 		return false, nil
 	}
-	if c.ProdSSH == "" {
+	if alias == "" {
 		currentMu.Unlock()
-		return false, fmt.Errorf("puerto %s cerrado y sin alias SSH configurado", c.Prod.Port)
+		return false, fmt.Errorf("port %s closed and no SSH alias configured", port)
 	}
-	if !ValidAlias(c.ProdSSH) {
+	if !ValidAlias(alias) {
 		currentMu.Unlock()
-		return false, fmt.Errorf("alias SSH inválido %q: solo letras, dígitos, '-', '_' o '.'", c.ProdSSH)
+		return false, fmt.Errorf("invalid SSH alias %q: only letters, digits, '-', '_' or '.'", alias)
 	}
 
 	// If we previously opened a tunnel that we haven't reaped, take a
@@ -94,18 +93,18 @@ func Ensure(c *config.Config) (opened bool, err error) {
 		current = nil
 	}
 
-	cmd := newSSHCommand(c.ProdSSH)
+	cmd := newSSHCommand(alias)
 	if e := cmd.Start(); e != nil {
 		currentMu.Unlock()
 		if stale != nil {
 			_ = stale.Process.Kill()
 			_ = stale.Wait()
 		}
-		return false, fmt.Errorf("no se pudo abrir el túnel vía '%s': %v", c.ProdSSH, e)
+		return false, fmt.Errorf("could not open tunnel via '%s': %v", alias, e)
 	}
 
 	for i := 0; i < 10; i++ {
-		if IsUp(c.Prod.Host, c.Prod.Port) {
+		if IsUp(host, port) {
 			current = cmd
 			currentMu.Unlock()
 			if stale != nil {
@@ -124,16 +123,16 @@ func Ensure(c *config.Config) (opened bool, err error) {
 		_ = stale.Process.Kill()
 		_ = stale.Wait()
 	}
-	return false, fmt.Errorf("el túnel no respondió tras abrirlo vía '%s'", c.ProdSSH)
+	return false, fmt.Errorf("tunnel did not respond after opening it via '%s'", alias)
 }
 
-// Close kills the tunnel that pgflow itself opened. It is a no-op if no
+// Close kills the tunnel that pgflower itself opened. It is a no-op if no
 // tunnel is tracked (e.g. the user opened one externally — we don't touch it).
 //
 // cmd.Wait() is performed outside the package lock so a slow process exit
 // does not block other tunnel operations (the TUI's status refresh, for
 // example).
-func Close(sshAlias string) error {
+func Close() error {
 	currentMu.Lock()
 	cmd := current
 	current = nil
@@ -147,7 +146,7 @@ func Close(sshAlias string) error {
 	return killErr
 }
 
-// IsOpen reports whether pgflow is currently tracking a tunnel subprocess.
+// IsOpen reports whether pgflower is currently tracking a tunnel subprocess.
 // Useful for tests and diagnostics; the TUI uses IsUp for the user-facing badge.
 func IsOpen() bool {
 	currentMu.Lock()

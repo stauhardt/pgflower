@@ -85,9 +85,9 @@ jobs:
           ver="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
           ext=""
           if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-          out="pgflow-$GOOS-$GOARCH$ext"
+          out="pgflower-$GOOS-$GOARCH$ext"
           go build -ldflags="-s -w -X main.version=$ver" -o "$out" .
           # Smoke test: the binary must at least print its version.
-          ./pgflow-$GOOS-$GOARCH$ext --version
-          ./pgflow-$GOOS-$GOARCH$ext --help
+          ./pgflower-$GOOS-$GOARCH$ext --version
+          ./pgflower-$GOOS-$GOARCH$ext --help
           ls -lh "$out"

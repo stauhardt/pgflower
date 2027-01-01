@@ -4,76 +4,71 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/ander0code/pgflow/internal/backups"
-	"github.com/ander0code/pgflow/internal/config"
-	"github.com/ander0code/pgflow/internal/naming"
-	"github.com/ander0code/pgflow/internal/pg"
-	"github.com/ander0code/pgflow/internal/tunnel"
+	"github.com/stauhardt/pgflower/internal/backups"
+	"github.com/stauhardt/pgflower/internal/config"
+	"github.com/stauhardt/pgflower/internal/naming"
+	"github.com/stauhardt/pgflower/internal/pg"
+	"github.com/stauhardt/pgflower/internal/tunnel"
 )
 
 type screen int
 
 const (
-	screenDashboard screen = iota
-	screenBackup
-	screenRestore
-	screenConfig
+	screenTree screen = iota
+	screenWizard
 )
 
 type modal int
 
 const (
 	modalNone modal = iota
-	modalConfirmDelete
-	modalError
 	modalHelp
+	modalError
+	modalConfirmDelete
 )
 
-type inputPurpose int
+// nodeKind is the type of one row in the navigation tree.
+type nodeKind int
 
 const (
-	inpNone inputPurpose = iota
-	inpNewFolder
-	inpNewDBName
-	inpConfigField
-	inpDumpName
-	inpFolderPrefix
-	inpTemplate
+	nkServersRoot nodeKind = iota
+	nkServer
+	nkDatabase
+	nkBackupsRoot
+	nkFolder
+	nkDump
+	nkPlaceholder // non-actionable row ("loading…", "(no databases)", ...)
 )
 
-var tsSuffix = regexp.MustCompile(`_\d{8}_\d{6}$`)
-
-// dashItem is one row in the dashboard list: a folder header or a dump.
-type dashItem struct {
-	isHeader bool
-	folder   string
-	dump     backups.Dump
+// treeNode is one visible row of the navigation tree.
+type treeNode struct {
+	kind      nodeKind
+	depth     int
+	parent    int // index in Model.nodes of the parent row, -1 if none
+	label     string
+	serverIdx int    // nkServer, nkDatabase
+	db        string // nkDatabase
+	folderIdx int    // nkFolder, nkDump: index into Model.folders
+	dumpIdx   int    // nkDump: index into the folder's dumps
+	expandKey string // container nodes: key into Model.expanded
+	expanded  bool
 }
-
-// pickMark is the optional validity indicator on a pickItem.
-type pickMark int
-
-const (
-	pickMarkNone    pickMark = iota // no indicator
-	pickMarkValid                   // ✓ — item verified OK
-	pickMarkInvalid                 // ✗ — item verified corrupt
-)
 
 // pickItem is one option in a wizard picker.
 type pickItem struct {
 	label string
 	value string
-	mark  pickMark
 	hint  string
 }
 
+// picker is a simple arrow-key list used by the wizard steps.
 type picker struct {
 	title  string
 	items  []pickItem
@@ -95,13 +90,98 @@ func (p *picker) current() pickItem {
 	return p.items[p.cursor]
 }
 
-// cfgField is one editable configuration value, grouped under a section.
-type cfgField struct {
-	section string
-	label   string
-	get     func(*config.Config) string
-	set     func(*config.Config, string)
-	secret  bool
+type inputPurpose int
+
+const (
+	inpNone inputPurpose = iota
+	inpServerURI
+	inpWizardURI
+	inpNewDBName
+	inpOptText
+)
+
+type browserPurpose int
+
+const (
+	bpNone browserPurpose = iota
+	bpBkDir
+	bpRsDump
+)
+
+// wizStep is one step of the guided wizard.
+type wizStep int
+
+const (
+	wsServer wizStep = iota
+	wsDatabase
+	wsOperation
+	wsDumpPick
+	wsOptions
+	wsConfirm
+)
+
+// wizOp is the operation chosen in the wizard.
+type wizOp int
+
+const (
+	wizOpNone wizOp = iota
+	wizOpBackup
+	wizOpRestore
+)
+
+// wizard holds the state of the guided workflow.
+type wizard struct {
+	active       bool
+	step         wizStep
+	afterDBsStep wizStep // step to enter once databases finish loading
+	waitingDBs   bool
+	history      []wizStep
+
+	op        wizOp
+	serverIdx int // index into cfg.Servers, -1 for ephemeral servers
+	server    config.Server
+	conn      config.Conn
+	dbs       []string
+	db        string
+	pick      picker
+
+	// backup
+	bkDir      string
+	bkFile     string
+	bkTemplate string
+	bkOpts     pg.DumpOptions
+	seqDB      string // database whose {seq} counter advances after success
+
+	// restore
+	rsDump    string
+	rsOpts    pg.RestoreOptions
+	rsModeIdx int // 0 = into existing database, 1 = drop & recreate first
+
+	// options form
+	opts      []optField
+	optCursor int
+}
+
+// targetExists reports whether the chosen target database already exists
+// on the selected server.
+func (w *wizard) targetExists() bool {
+	for _, d := range w.dbs {
+		if strings.EqualFold(d, w.db) {
+			return true
+		}
+	}
+	return false
+}
+
+// restoreMode resolves the target preparation mode for the restore.
+func (w *wizard) restoreMode() string {
+	if !w.targetExists() {
+		return "create"
+	}
+	if w.rsModeIdx == 1 {
+		return "replace"
+	}
+	return "existing"
 }
 
 type Model struct {
@@ -112,123 +192,96 @@ type Model struct {
 	scr   screen
 	modal modal
 
-	// dashboard
-	folders    []backups.Folder
-	visible    []dashItem
-	cursor     int
-	collapsed  map[string]bool
-	lastScan   time.Time
-	selectPath string // dump a seleccionar tras el próximo scan (p.ej. el backup recién creado)
-
-	// health
-	localOK     bool
-	tunnelOK    bool
-	prodOK      bool
-	statusKnown bool
+	// navigation tree
+	nodes       []treeNode
+	cursor      int
+	expanded    map[string]bool
+	folders     []backups.Folder
+	serverDBs   map[int][]string
+	serverErr   map[int]string
+	serverOK    map[int]bool
+	serverVer   map[int]string
+	serverScan  map[int]bool
+	loadingDBs  map[int]bool
+	tunnelUp    map[int]bool
+	dbInfoCache map[string]dbInfo
 
 	// transient status line
 	status    string
 	statusErr bool
 
-	// running op
+	// running operation
 	running   bool
 	streaming bool
 	runLabel  string
 	runStart  time.Time
 	spinner   int
+	logLines  []string
+	logCh     chan logEvent
 
-	// live log (streaming dump/restore)
-	logLines []string
-	logCh    chan logEvent
-
-	// splash
-	splashUntil time.Time
+	// guided wizard
+	wiz wizard
 
 	// shared text input
 	input        textinput.Model
 	inputPurpose inputPurpose
 
-	// wizard picker
-	pick picker
-	step int
-
-	// cached db lists (for wizard back-navigation + existence checks)
-	prodDBs          []string
-	localDBs         []string
-	awaitLocalPicker bool
-
-	// backup flow
-	bkDB       string
-	bkFolder   string
-	bkFile     string // nombre propuesto del dump (editable en el confirm)
-	bkPrefix   string // prefijo de la carpeta destino (para mostrar)
-	bkTemplate string // plantilla efectiva del nombre (por db)
-	bkUsesSeq  bool   // si la plantilla usa {seq} → autoincrementar al terminar
-
-	// restore flow
-	rsFolder      string
-	rsDump        string
-	rsMode        string // CREATE | REPLACE
-	rsTarget      string
-	suggestedName string
+	// file browser overlay
+	browser        *fileBrowser
+	browserPurpose browserPurpose
 
 	// modal payloads
 	errTitle string
 	errText  string
 	delPath  string
 	delName  string
-
-	// config screen
-	cfgCursor int
-	cfgFields []cfgField
 }
 
 func New() *Model {
+	cfg := config.Load()
+	applyTheme(cfg.Theme)
+
 	ti := textinput.New()
-	ti.CharLimit = 128
+	ti.CharLimit = 256
 	ti.Prompt = "❯ "
 
 	m := &Model{
-		cfg:         config.Load(),
-		scr:         screenDashboard,
+		cfg:         cfg,
+		scr:         screenTree,
 		modal:       modalNone,
-		collapsed:   map[string]bool{},
+		expanded:    map[string]bool{"root:servers": true, "root:backups": true},
+		serverDBs:   map[int][]string{},
+		serverErr:   map[int]string{},
+		serverOK:    map[int]bool{},
+		serverVer:   map[int]string{},
+		serverScan:  map[int]bool{},
+		loadingDBs:  map[int]bool{},
+		tunnelUp:    map[int]bool{},
+		dbInfoCache: map[string]dbInfo{},
 		input:       ti,
-		splashUntil: time.Now().Add(1400 * time.Millisecond),
 	}
 
-	// Validate the on-disk config up front: a missing or non-writable
-	// backup directory should not silently produce an empty dashboard
-	// (and a confusing "permission denied" much later during dump).
-	if err := ensureBackupDir(m.cfg.BackupDir); err != nil {
-		m.errTitle = "Carpeta de backups no disponible"
-		m.errText = fmt.Sprintf("no se pudo crear/escribir en %q: %v\n\nCorrige PGFLOW_BACKUP_DIR en ~/.pgflow.conf o en la pantalla de Configuración.", m.cfg.BackupDir, err)
-		m.modal = modalError
-	} else if m.cfg.BackupDir == "" {
-		m.errTitle = "Configuración incompleta"
-		m.errText = "PGFLOW_BACKUP_DIR está vacío. Configúralo en la pantalla de Configuración."
+	// Validate the backup directory up front: a missing or non-writable
+	// directory should not silently produce an empty tree.
+	if err := ensureBackupDir(cfg.BackupDir); err != nil {
+		m.errTitle = "Backup directory not available"
+		m.errText = fmt.Sprintf("could not create/write to %q: %v\n\nFix \"backup_dir\" in %s.", cfg.BackupDir, err, config.Path())
 		m.modal = modalError
 	}
-
+	m.rebuildTree()
 	return m
 }
 
-func (m *Model) Init() tea.Cmd {
-	return tea.Batch(scanCmd(m.cfg), statusCmd(m.cfg), splashTickCmd(), tickCmd())
-}
-
 // ensureBackupDir creates the backup directory (and its logs subdir) if
-// missing, and verifies it is writable. It returns the first error it
-// encounters so the TUI can surface it via the error modal.
+// missing, and verifies it is writable.
 func ensureBackupDir(dir string) error {
 	if dir == "" {
-		return fmt.Errorf("directorio vacío")
+		return fmt.Errorf("empty directory")
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "logs"), 0o755); err != nil {
 		return err
 	}
-	// Probe writability with a temp file we delete immediately.
-	probe := filepath.Join(dir, ".pgflow-writeprobe")
+	probe := filepath.Join(dir, ".pgflower-writeprobe")
 	if err := os.WriteFile(probe, []byte{}, 0o600); err != nil {
 		return err
 	}
@@ -236,16 +289,14 @@ func ensureBackupDir(dir string) error {
 	return nil
 }
 
+func (m *Model) Init() tea.Cmd {
+	return tea.Batch(scanCmd(m.cfg), probeServersCmd(m.cfg), tickCmd())
+}
+
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		return m, nil
-
-	case splashTickMsg:
-		if time.Now().Before(m.splashUntil) {
-			return m, splashTickCmd()
-		}
 		return m, nil
 
 	case spinnerTickMsg:
@@ -257,8 +308,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		cmds := []tea.Cmd{tickCmd()}
-		if m.scr == screenDashboard && m.modal == modalNone && !m.running {
-			cmds = append(cmds, statusCmd(m.cfg))
+		if m.scr == screenTree && m.modal == modalNone && !m.running {
+			cmds = append(cmds, probeServersCmd(m.cfg))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -268,116 +319,51 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case scanDoneMsg:
 		if msg.err != nil {
-			m.setStatus("error al escanear: "+msg.err.Error(), true)
+			m.setStatus("scan error: "+msg.err.Error(), true)
 			return m, statusClearCmd()
 		}
 		m.folders = msg.folders
-		m.lastScan = time.Now()
-		m.rebuildVisible()
-		if m.selectPath != "" {
-			m.selectDumpByPath(m.selectPath)
-			m.selectPath = ""
-		}
+		m.rebuildTree()
 		return m, nil
 
-	case statusDoneMsg:
-		m.localOK, m.tunnelOK, m.prodOK = msg.localOK, msg.tunnelOK, msg.prodOK
-		m.statusKnown = true
-		return m, nil
-
-	case prodDBsMsg:
-		m.running = false
-		if msg.err != nil {
-			return m, m.fail("No se pudo preparar el backup", msg.err)
-		}
-		if len(msg.dbs) == 0 {
-			return m, m.fail("Sin bases", fmt.Errorf("no se encontraron bases en producción"))
-		}
-		m.prodDBs = msg.dbs
-		m.pick = dbsPicker("base a respaldar", msg.dbs)
-		m.scr = screenBackup
-		m.step = 1
-		return m, nil
-
-	case localDBsMsg:
-		m.localDBs = msg.dbs
-		if m.awaitLocalPicker {
-			m.awaitLocalPicker = false
-			m.running = false
-			if msg.err != nil {
-				return m, m.fail("No se pudieron listar las bases locales", msg.err)
+	case serversStatusMsg:
+		for _, st := range msg.results {
+			m.serverOK[st.idx] = st.ok
+			m.serverVer[st.idx] = st.version
+			m.tunnelUp[st.idx] = st.tunnelUp
+			if st.err != "" {
+				m.serverErr[st.idx] = st.err
+			} else {
+				delete(m.serverErr, st.idx)
 			}
-			if len(msg.dbs) == 0 {
-				m.setStatus("no hay bases locales; usa 'crear nueva'", true)
-				return m, statusClearCmd()
-			}
-			m.pick = dbsPicker("base local a reemplazar", msg.dbs)
-			m.step = 31
 		}
+		m.rebuildTree()
 		return m, nil
+
+	case dbsLoadedMsg:
+		return m.handleDBsLoaded(msg)
+
+	case dbInfoMsg:
+		key := fmt.Sprintf("%d:%s", msg.serverIdx, msg.db)
+		m.dbInfoCache[key] = msg.info
+		return m, nil
+
+	case tunnelEnsuredMsg:
+		return m.handleTunnelEnsured(msg)
+
+	case connTestMsg:
+		return m.handleConnTest(msg)
 
 	case streamStartedMsg:
 		m.logCh = msg.ch
 		return m, waitForLog(msg.ch)
 
 	case logEventMsg:
-		if !msg.done {
-			if msg.line != "" {
-				m.logLines = append(m.logLines, msg.line)
-				if len(m.logLines) > 500 {
-					m.logLines = m.logLines[len(m.logLines)-500:]
-				}
-			}
-			if m.logCh != nil {
-				return m, waitForLog(m.logCh)
-			}
-			return m, nil
-		}
-		// terminal event: operation finished
-		m.running = false
-		m.streaming = false
-		m.logCh = nil
-		m.scr = screenDashboard
-		m.step = 0
-		switch msg.kind {
-		case "dump":
-			if msg.err != nil {
-				return m, m.fail("El backup falló", msg.err)
-			}
-			extra := ""
-			if msg.dumpRes.Warnings > 0 {
-				extra = fmt.Sprintf(" · %d aviso(s)", msg.dumpRes.Warnings)
-			}
-			m.selectPath = msg.dumpRes.File // quedará seleccionado tras el scan
-			if m.bkUsesSeq {
-				// If the counter doesn't advance, the next backup of this db
-				// would propose the same name and overwrite the dump we just
-				// created. Surface the failure so the user notices.
-				if berr := naming.BumpSeq(m.bkDB); berr != nil {
-					m.setStatus(fmt.Sprintf("⚠ backup listo en %s — no pude avanzar el contador de secuencia: %s",
-						msg.dumpRes.Elapsed.Round(time.Second), berr), true)
-					return m, tea.Batch(scanCmd(m.cfg), statusClearCmd())
-				}
-			}
-			m.setStatus(fmt.Sprintf("✓ backup listo en %s — %s%s",
-				msg.dumpRes.Elapsed.Round(time.Second), filepath.Base(msg.dumpRes.File), extra), false)
-		case "restore":
-			if msg.err != nil {
-				return m, m.fail("El restore falló", msg.err)
-			}
-			if msg.restoreRes.Status == "warnings" {
-				m.setStatus(fmt.Sprintf("⚠ restore con %d aviso(s) — %d tablas en '%s'",
-					msg.restoreRes.Warnings, msg.restoreRes.Tables, msg.target), true)
-			} else {
-				m.setStatus(fmt.Sprintf("✓ restore correcto (%s) — %d tablas en '%s'",
-					msg.restoreRes.Elapsed.Round(time.Second), msg.restoreRes.Tables, msg.target), false)
-			}
-		}
-		return m, tea.Batch(scanCmd(m.cfg), statusClearCmd())
+		return m.handleLogEvent(msg)
 
 	case verifyDoneMsg:
 		if msg.res.Valid {
-			m.setStatus(fmt.Sprintf("✓ %s válido — %s · %d objetos",
+			m.setStatus(fmt.Sprintf("✓ %s is valid — %s · %d objects",
 				filepath.Base(msg.path), humanSize(msg.res.SizeBytes), msg.res.Objects), false)
 		} else {
 			m.setStatus(fmt.Sprintf("✗ %s — %s", filepath.Base(msg.path), msg.res.Err), true)
@@ -386,34 +372,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case deleteDoneMsg:
 		if msg.err != nil {
-			return m, m.fail("No se pudo borrar", msg.err)
+			return m, m.fail("Could not delete", msg.err)
 		}
-		m.setStatus("🗑 borrado "+msg.name, false)
+		m.setStatus("🗑 deleted "+msg.name, false)
 		return m, tea.Batch(scanCmd(m.cfg), statusClearCmd())
-
-	case tunnelDoneMsg:
-		m.running = false
-		if msg.err != nil {
-			return m, m.fail("Túnel", msg.err)
-		}
-		m.tunnelOK = msg.up
-		switch {
-		case msg.external:
-			m.setStatus("⚠ el puerto ya estaba abierto por otro proceso — pgflow no lo controla", true)
-		case msg.up:
-			m.setStatus("✓ túnel abierto", false)
-		default:
-			m.setStatus("túnel cerrado", false)
-		}
-		return m, tea.Batch(statusCmd(m.cfg), statusClearCmd())
-
-	case connTestMsg:
-		if msg.err != nil {
-			m.setStatus(fmt.Sprintf("✗ %s: %s", msg.label, msg.err.Error()), true)
-		} else {
-			m.setStatus(fmt.Sprintf("✓ %s — PostgreSQL %s", msg.label, msg.version), false)
-		}
-		return m, statusClearCmd()
 
 	case tea.KeyMsg:
 		return m.handleKey(msg)
@@ -430,29 +392,24 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.input.Focused() {
+		return m.handleInputKey(msg)
+	}
+	if m.browser != nil {
+		return m.handleBrowserKey(msg)
+	}
 	if m.modal != modalNone {
 		return m.handleModalKey(msg)
 	}
-	switch m.scr {
-	case screenBackup:
-		return m.handleBackupKey(msg)
-	case screenRestore:
-		return m.handleRestoreKey(msg)
-	case screenConfig:
-		return m.handleConfigKey(msg)
-	default:
-		return m.handleDashboardKey(msg)
+	if m.wiz.active {
+		return m.handleWizardKey(msg)
 	}
+	return m.handleTreeKey(msg)
 }
 
 func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.modal {
-	case modalError:
-		switch msg.String() {
-		case "enter", "esc", "q":
-			m.modal = modalNone
-		}
-	case modalHelp:
+	case modalError, modalHelp:
 		switch msg.String() {
 		case "enter", "esc", "q", "?":
 			m.modal = modalNone
@@ -469,42 +426,231 @@ func (m *Model) handleModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleDashboardKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+// ── navigation tree ──────────────────────────────────────────────────────────
+
+// rebuildTree rebuilds the flattened visible node list from the expansion
+// state, the configured servers and the scanned backups.
+func (m *Model) rebuildTree() {
+	m.nodes = m.nodes[:0]
+
+	rootSrv := len(m.nodes)
+	srvExpanded := m.expanded["root:servers"]
+	m.nodes = append(m.nodes, treeNode{kind: nkServersRoot, depth: 0, parent: -1, label: "Servers", expandKey: "root:servers", expanded: srvExpanded})
+	if srvExpanded {
+		for i, s := range m.cfg.Servers {
+			key := fmt.Sprintf("server:%d", i)
+			exp := m.expanded[key]
+			idx := len(m.nodes)
+			m.nodes = append(m.nodes, treeNode{
+				kind: nkServer, depth: 1, parent: rootSrv,
+				label: m.serverLabel(i, s), serverIdx: i, expandKey: key, expanded: exp,
+			})
+			if !exp {
+				continue
+			}
+			switch {
+			case m.loadingDBs[i]:
+				m.nodes = append(m.nodes, treeNode{kind: nkPlaceholder, depth: 2, parent: idx, label: "loading…", serverIdx: i})
+			case m.serverErr[i] != "" && !m.serverScan[i]:
+				m.nodes = append(m.nodes, treeNode{kind: nkPlaceholder, depth: 2, parent: idx, label: "error: " + m.serverErr[i], serverIdx: i})
+			case m.serverScan[i] && len(m.serverDBs[i]) == 0:
+				m.nodes = append(m.nodes, treeNode{kind: nkPlaceholder, depth: 2, parent: idx, label: "(no databases)", serverIdx: i})
+			default:
+				for _, db := range m.serverDBs[i] {
+					m.nodes = append(m.nodes, treeNode{kind: nkDatabase, depth: 2, parent: idx, label: db, serverIdx: i, db: db})
+				}
+			}
+		}
+	}
+
+	rootBk := len(m.nodes)
+	bkExpanded := m.expanded["root:backups"]
+	m.nodes = append(m.nodes, treeNode{kind: nkBackupsRoot, depth: 0, parent: -1, label: "Backups", expandKey: "root:backups", expanded: bkExpanded})
+	if bkExpanded {
+		if len(m.folders) == 0 {
+			m.nodes = append(m.nodes, treeNode{kind: nkPlaceholder, depth: 1, parent: rootBk, label: "(no backups yet)"})
+		}
+		for fi, f := range m.folders {
+			key := "folder:" + f.Name
+			exp := m.expanded[key]
+			idx := len(m.nodes)
+			m.nodes = append(m.nodes, treeNode{
+				kind: nkFolder, depth: 1, parent: rootBk,
+				label: fmt.Sprintf("%s (%d)", f.Name, len(f.Dumps)), folderIdx: fi, expandKey: key, expanded: exp,
+			})
+			if exp {
+				for di, d := range f.Dumps {
+					m.nodes = append(m.nodes, treeNode{kind: nkDump, depth: 2, parent: idx, label: d.Name, folderIdx: fi, dumpIdx: di})
+				}
+			}
+		}
+	}
+
+	if m.cursor >= len(m.nodes) {
+		m.cursor = len(m.nodes) - 1
+	}
+	if m.cursor < 0 {
+		m.cursor = 0
+	}
+}
+
+// serverLabel builds the tree row label for a server, including a health
+// badge: ✓ reachable, ✗ error, ○ tunnel closed, · unknown.
+func (m *Model) serverLabel(i int, s config.Server) string {
+	badge := "·"
+	switch {
+	case m.serverOK[i]:
+		badge = "✓"
+	case m.serverErr[i] != "":
+		badge = "✗"
+	}
+	if s.SSHAlias != "" && !m.tunnelUp[i] && !m.serverOK[i] {
+		badge = "○"
+	}
+	return fmt.Sprintf("%s %s  %s", badge, s.Name, s.Label())
+}
+
+func (m *Model) curNode() *treeNode {
+	if m.cursor < 0 || m.cursor >= len(m.nodes) {
+		return nil
+	}
+	return &m.nodes[m.cursor]
+}
+
+func (m *Model) curDump() *backups.Dump {
+	n := m.curNode()
+	if n == nil || n.kind != nkDump || n.folderIdx < 0 || n.folderIdx >= len(m.folders) {
+		return nil
+	}
+	f := &m.folders[n.folderIdx]
+	if n.dumpIdx < 0 || n.dumpIdx >= len(f.Dumps) {
+		return nil
+	}
+	return &f.Dumps[n.dumpIdx]
+}
+
+// moveCursor moves the tree cursor and fetches database details when a
+// database row becomes selected.
+func (m *Model) moveCursor(d int) tea.Cmd {
+	n := len(m.nodes)
+	if n == 0 {
+		return nil
+	}
+	m.cursor = (m.cursor + d + n) % n
+	return m.maybeFetchDBInfo()
+}
+
+// maybeFetchDBInfo returns a command fetching size/table count when the
+// selected row is a database whose details are not cached yet.
+func (m *Model) maybeFetchDBInfo() tea.Cmd {
+	n := m.curNode()
+	if n == nil || n.kind != nkDatabase || n.db == "" || n.serverIdx < 0 || n.serverIdx >= len(m.cfg.Servers) {
+		return nil
+	}
+	key := fmt.Sprintf("%d:%s", n.serverIdx, n.db)
+	if _, ok := m.dbInfoCache[key]; ok {
+		return nil
+	}
+	return dbInfoCmd(n.serverIdx, m.cfg.Servers[n.serverIdx], n.db)
+}
+
+// toggleExpand toggles the expansion of the selected container node. When a
+// server is expanded for the first time, its databases are loaded.
+func (m *Model) toggleExpand() tea.Cmd {
+	n := m.curNode()
+	if n == nil || n.expandKey == "" {
+		return nil
+	}
+	m.expanded[n.expandKey] = !m.expanded[n.expandKey]
+	if !m.expanded[n.expandKey] {
+		m.rebuildTree()
+		return nil
+	}
+	// Expanding: load databases for server nodes when not yet scanned.
+	if n.kind == nkServer && !m.serverScan[n.serverIdx] && !m.loadingDBs[n.serverIdx] {
+		return m.loadServerDBs(n.serverIdx)
+	}
+	m.rebuildTree()
+	return nil
+}
+
+// loadServerDBs loads the database list of a server, opening its SSH tunnel
+// first when configured and not yet up.
+func (m *Model) loadServerDBs(idx int) tea.Cmd {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return nil
+	}
+	s := m.cfg.Servers[idx]
+	m.loadingDBs[idx] = true
+	m.rebuildTree()
+	if s.SSHAlias != "" {
+		conn, err := s.Conn()
+		if err == nil && !tunnel.IsUp(conn.Host, conn.Port) {
+			m.running = true
+			m.runLabel = "opening SSH tunnel…"
+			m.runStart = time.Now()
+			m.spinner = 0
+			return tea.Batch(ensureTunnelCmd(idx, s), spinnerTickCmd())
+		}
+	}
+	return listDBsCmd(idx, s)
+}
+
+func (m *Model) handleTreeKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
 		return m, tea.Quit
 	case "up", "k":
-		m.moveCursor(-1)
+		return m, m.moveCursor(-1)
 	case "down", "j":
-		m.moveCursor(1)
+		return m, m.moveCursor(1)
 	case "g":
 		m.cursor = 0
-		m.skipHeaderForward()
+		return m, m.maybeFetchDBInfo()
 	case "G":
-		if len(m.visible) > 0 {
-			m.cursor = len(m.visible) - 1
+		if len(m.nodes) > 0 {
+			m.cursor = len(m.nodes) - 1
 		}
-	case "enter":
-		if it := m.curItem(); it != nil {
-			if it.isHeader {
-				m.collapsed[it.folder] = !m.collapsed[it.folder]
-				m.rebuildVisible()
-			} else {
-				return m.quickRestore()
+		return m, m.maybeFetchDBInfo()
+	case "enter", " ":
+		n := m.curNode()
+		if n == nil {
+			return m, nil
+		}
+		switch n.kind {
+		case nkServersRoot, nkBackupsRoot, nkServer, nkFolder:
+			return m, m.toggleExpand()
+		case nkDatabase:
+			return m.startOpChoiceForDB(n.serverIdx, n.db)
+		case nkDump:
+			if d := m.curDump(); d != nil {
+				return m.startRestoreForDump(d.Path)
 			}
 		}
-	case " ":
-		if it := m.curItem(); it != nil && it.isHeader {
-			m.collapsed[it.folder] = !m.collapsed[it.folder]
-			m.rebuildVisible()
+	case "left", "h":
+		n := m.curNode()
+		if n == nil {
+			return m, nil
 		}
+		if n.expanded && n.expandKey != "" {
+			return m, m.toggleExpand()
+		}
+		if n.parent >= 0 {
+			m.cursor = n.parent
+		}
+		return m, m.maybeFetchDBInfo()
+	case "right", "l":
+		n := m.curNode()
+		if n != nil && n.expandKey != "" && !n.expanded {
+			return m, m.toggleExpand()
+		}
+		return m, nil
+	case "w":
+		return m.startGuidedWizard()
 	case "b":
-		return m.startRun("conectando a producción…", prepBackupCmd(m.cfg))
+		return m.treeBackup()
 	case "r":
-		if m.curDump() != nil {
-			return m.quickRestore()
-		}
-		return m.startRestore()
+		return m.treeRestore()
 	case "v":
 		if d := m.curDump(); d != nil {
 			return m, verifyCmd(d.Path)
@@ -515,267 +661,906 @@ func (m *Model) handleDashboardKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modal = modalConfirmDelete
 		}
 	case "t":
-		label := "abriendo túnel…"
-		if m.tunnelOK {
-			label = "cerrando túnel…"
-		}
-		return m.startRun(label, tunnelToggleCmd(m.cfg))
-	case "c":
-		m.openConfig()
-		return m, statusCmd(m.cfg)
+		return m.treeTestConn()
+	case "o":
+		return m.treeTunnelToggle()
+	case "a":
+		m.startInput(inpServerURI, "postgres://user:password@host:5432/dbname", "")
+		return m, nil
 	case "?":
 		m.modal = modalHelp
 	case "ctrl+r", "R":
-		return m, tea.Batch(scanCmd(m.cfg), statusCmd(m.cfg))
+		return m, tea.Batch(scanCmd(m.cfg), probeServersCmd(m.cfg))
 	}
 	return m, nil
 }
 
-// ── backup wizard ────────────────────────────────────────────────────────────
-
-func (m *Model) handleBackupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.input.Focused() {
-		return m.handleInputKey(msg)
+// treeBackup starts a backup flow appropriate for the selected node.
+func (m *Model) treeBackup() (tea.Model, tea.Cmd) {
+	n := m.curNode()
+	if n == nil {
+		return m.startGuidedWizard()
 	}
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "esc":
-		return m.cancelFlow()
-	case "up", "k":
-		m.pick.move(-1)
-	case "down", "j":
-		m.pick.move(1)
-	case "left", "h":
-		return m.backupBack()
-	case "e":
-		if m.step == 3 {
-			m.startInput(inpDumpName, "nombre del archivo", m.bkFile)
+	switch n.kind {
+	case nkServer:
+		return m.startBackupForServer(n.serverIdx)
+	case nkDatabase:
+		return m.startBackupForDB(n.serverIdx, n.db)
+	default:
+		return m.startGuidedWizard()
+	}
+}
+
+// treeRestore starts a restore flow appropriate for the selected node.
+func (m *Model) treeRestore() (tea.Model, tea.Cmd) {
+	n := m.curNode()
+	if n == nil {
+		return m.startGuidedWizard()
+	}
+	switch n.kind {
+	case nkDump:
+		if d := m.curDump(); d != nil {
+			return m.startRestoreForDump(d.Path)
 		}
-	case "p":
-		if m.step == 3 {
-			folder := filepath.Base(m.bkFolder)
-			cur := naming.Prefix(folder)
-			if cur == "" {
-				cur = naming.Recommend(folder)
-			}
-			m.startInput(inpFolderPrefix, "prefijo de la carpeta", cur)
-		}
-	case "t":
-		if m.step == 3 {
-			m.startInput(inpTemplate, "plantilla del nombre", m.bkTemplate)
-		}
-	case "enter":
-		return m.backupSelect()
+		return m, nil
+	case nkDatabase:
+		return m.startRestoreForDB(n.serverIdx, n.db)
+	case nkServer:
+		return m.startRestoreForServer(n.serverIdx)
+	default:
+		return m.startGuidedWizard()
 	}
-	return m, nil
 }
 
-func (m *Model) backupSelect() (tea.Model, tea.Cmd) {
-	switch m.step {
-	case 1:
-		m.bkDB = m.pick.current().value
-		m.step = 2
-		m.pick = m.folderPicker()
-	case 2:
-		it := m.pick.current()
-		if it.value == "__new__" {
-			m.startInput(inpNewFolder, "nombre de la carpeta", "")
-			return m, nil
-		}
-		m.bkFolder = it.value
-		m.proposeDumpName()
-		m.step = 3
-	case 3:
-		return m.startStream("Backup · "+m.bkDB, streamDumpCmd(m.cfg, m.bkDB, m.bkFolder, m.bkFile))
-	}
-	return m, nil
-}
-
-// proposeDumpName sets the default dump file name for the chosen folder/db.
-// The name is built by naming.Render from the per-database template
-// (naming.Template, falling back to naming.DefaultTemplate(prefix)) and
-// the folder prefix. Tokens: {db} {date} {time} {datetime} {seq} {prefix}.
-// If the template uses {seq}, the counter auto-increments after a
-// successful backup (naming.BumpSeq).
-func (m *Model) proposeDumpName() {
-	folder := filepath.Base(m.bkFolder)
-	m.bkPrefix = naming.Prefix(folder)
-	m.bkTemplate = naming.Template(m.bkDB)
-	if m.bkTemplate == "" {
-		m.bkTemplate = naming.DefaultTemplate(m.bkPrefix)
-	}
-	m.bkUsesSeq = strings.Contains(m.bkTemplate, "{seq}")
-	seq := naming.Seq(m.bkDB) + 1
-	m.bkFile = naming.Render(m.bkTemplate, m.bkDB, m.bkPrefix, time.Now(), seq)
-}
-
-func (m *Model) backupBack() (tea.Model, tea.Cmd) {
-	switch m.step {
-	case 2:
-		m.step = 1
-		m.pick = dbsPicker("base a respaldar", m.prodDBs)
-	case 3:
-		m.step = 2
-		m.pick = m.folderPicker()
-	}
-	return m, nil
-}
-
-func (m *Model) folderPicker() picker {
-	var items []pickItem
-	for _, f := range m.folders {
-		hint := fmt.Sprintf("%d backup(s)", len(f.Dumps))
-		if p := naming.Prefix(f.Name); p != "" {
-			hint = "prefijo " + p + " · " + hint
-		}
-		items = append(items, pickItem{label: f.Name, value: f.Path, hint: hint})
-	}
-	items = append(items, pickItem{label: "➕ Crear carpeta nueva", value: "__new__"})
-	return picker{title: "carpeta destino", items: items}
-}
-
-// ── restore wizard ───────────────────────────────────────────────────────────
-
-func (m *Model) startRestore() (tea.Model, tea.Cmd) {
-	p := m.restoreFolderPicker()
-	if len(p.items) == 0 {
-		return m, m.fail("Sin backups", fmt.Errorf("no hay carpetas con dumps en %s", m.cfg.BackupDir))
-	}
-	m.pick = p
-	m.scr = screenRestore
-	m.step = 1
-	return m, localDBsCmd(m.cfg) // populate in the background for existence checks
-}
-
-func (m *Model) quickRestore() (tea.Model, tea.Cmd) {
-	d := m.curDump()
-	if d == nil {
+func (m *Model) treeTestConn() (tea.Model, tea.Cmd) {
+	n := m.curNode()
+	if n == nil {
 		return m, nil
 	}
-	m.rsFolder = m.curItem().folder
-	m.rsDump = d.Path
-	m.scr = screenRestore
-	m.step = 3
-	m.pick = targetPicker()
-	return m, localDBsCmd(m.cfg)
-}
-
-func (m *Model) handleRestoreKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.input.Focused() {
-		return m.handleInputKey(msg)
+	if n.kind == nkServersRoot {
+		m.setStatus("probing all servers…", false)
+		return m, probeServersCmd(m.cfg)
 	}
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "esc":
-		return m.cancelFlow()
-	case "up", "k":
-		m.pick.move(-1)
-	case "down", "j":
-		m.pick.move(1)
-	case "left", "h":
-		return m.restoreBack()
-	case "enter":
-		return m.restoreSelect()
+	if n.kind == nkServer && n.serverIdx >= 0 && n.serverIdx < len(m.cfg.Servers) {
+		s := m.cfg.Servers[n.serverIdx]
+		m.setStatus("testing "+s.Name+"…", false)
+		return m, testConnCmd("probe", s.Name, s)
 	}
 	return m, nil
 }
 
-func (m *Model) restoreSelect() (tea.Model, tea.Cmd) {
-	switch m.step {
-	case 1:
-		m.rsFolder = m.pick.current().value
-		m.step = 2
-		m.pick = m.dumpPicker(m.rsFolder)
-	case 2:
-		m.rsDump = m.pick.current().value
-		m.step = 3
-		m.pick = targetPicker()
-	case 3:
-		switch m.pick.current().value {
-		case "create":
-			m.suggestedName = suggestLocalName(m.rsDump)
-			m.startInput(inpNewDBName, "nombre de la base nueva", m.suggestedName)
-		case "replace":
-			m.awaitLocalPicker = true
-			return m.startRun("listando bases locales…", localDBsCmd(m.cfg))
+func (m *Model) treeTunnelToggle() (tea.Model, tea.Cmd) {
+	n := m.curNode()
+	if n == nil || n.kind != nkServer || n.serverIdx < 0 || n.serverIdx >= len(m.cfg.Servers) {
+		return m, nil
+	}
+	s := m.cfg.Servers[n.serverIdx]
+	if s.SSHAlias == "" {
+		m.setStatus("no SSH alias configured for server '"+s.Name+"'", true)
+		return m, statusClearCmd()
+	}
+	conn, err := s.Conn()
+	if err != nil {
+		return m, m.fail("Tunnel", err)
+	}
+	if tunnel.IsUp(conn.Host, conn.Port) {
+		m.setStatus("closing tunnel…", false)
+		return m, closeTunnelCmd()
+	}
+	m.running = true
+	m.runLabel = "opening SSH tunnel…"
+	m.runStart = time.Now()
+	m.spinner = 0
+	return m, tea.Batch(ensureTunnelCmd(n.serverIdx, s), spinnerTickCmd())
+}
+
+// ── async message handlers ───────────────────────────────────────────────────
+
+func (m *Model) handleDBsLoaded(msg dbsLoadedMsg) (tea.Model, tea.Cmd) {
+	// Wizard flow: the wizard asked for the databases of its server.
+	if m.wiz.active && m.wiz.waitingDBs {
+		m.wiz.waitingDBs = false
+		m.running = false
+		if msg.err != nil {
+			return m, m.fail("Could not list databases", msg.err)
 		}
-	case 31:
-		m.rsTarget = m.pick.current().value
-		m.rsMode = "REPLACE"
-		m.step = 4
-	case 4:
-		return m.startStream("Restore · "+m.rsTarget, streamRestoreCmd(m.cfg, m.rsDump, m.rsMode, m.rsTarget))
+		m.wiz.dbs = msg.dbs
+		m.wiz.step = m.wiz.afterDBsStep
+		m.wiz.history = append(m.wiz.history, wsServer)
+		switch m.wiz.step {
+		case wsDatabase:
+			m.wiz.pick = m.dbPicker()
+		case wsOperation:
+			m.wiz.pick = operationPicker()
+		}
+		return m, nil
+	}
+	// Tree flow: a server node was expanded.
+	idx := msg.idx
+	m.loadingDBs[idx] = false
+	m.running = false
+	if msg.err != nil {
+		m.serverErr[idx] = msg.err.Error()
+	} else {
+		delete(m.serverErr, idx)
+		m.serverDBs[idx] = msg.dbs
+		m.serverScan[idx] = true
+	}
+	m.rebuildTree()
+	return m, nil
+}
+
+func (m *Model) handleTunnelEnsured(msg tunnelEnsuredMsg) (tea.Model, tea.Cmd) {
+	// Wizard chain: tunnel opened, now load the databases.
+	if m.wiz.active && m.wiz.waitingDBs && msg.idx >= 0 {
+		if msg.err != nil {
+			m.wiz.waitingDBs = false
+			m.running = false
+			return m, m.fail("Could not open SSH tunnel", msg.err)
+		}
+		if msg.idx < len(m.cfg.Servers) {
+			return m, listDBsCmd(msg.idx, m.cfg.Servers[msg.idx])
+		}
+		return m, nil
+	}
+	m.running = false
+	if msg.idx == -1 {
+		if msg.err != nil {
+			return m, m.fail("Tunnel", msg.err)
+		}
+		m.setStatus("tunnel closed", false)
+		return m, tea.Batch(probeServersCmd(m.cfg), statusClearCmd())
+	}
+	if msg.err != nil {
+		return m, m.fail("Could not open SSH tunnel", msg.err)
+	}
+	m.tunnelUp[msg.idx] = true
+	m.setStatus("✓ tunnel open", false)
+	// A tree expansion triggered the tunnel open; continue loading DBs.
+	if m.loadingDBs[msg.idx] {
+		if msg.idx < len(m.cfg.Servers) {
+			return m, tea.Batch(listDBsCmd(msg.idx, m.cfg.Servers[msg.idx]), statusClearCmd())
+		}
+	}
+	return m, tea.Batch(probeServersCmd(m.cfg), statusClearCmd())
+}
+
+func (m *Model) handleConnTest(msg connTestMsg) (tea.Model, tea.Cmd) {
+	switch msg.purpose {
+	case "probe":
+		if msg.err != nil {
+			m.setStatus(fmt.Sprintf("✗ %s: %s", msg.label, msg.err.Error()), true)
+		} else {
+			m.setStatus(fmt.Sprintf("✓ %s — PostgreSQL %s", msg.label, msg.version), false)
+		}
+		return m, tea.Batch(probeServersCmd(m.cfg), statusClearCmd())
+	case "add":
+		if msg.err != nil {
+			return m, m.fail("Connection failed", msg.err)
+		}
+		if err := m.cfg.AddServer(msg.server); err != nil {
+			return m, m.fail("Could not save server", err)
+		}
+		m.rebuildTree()
+		m.setStatus(fmt.Sprintf("✓ server '%s' added — PostgreSQL %s", msg.server.Name, msg.version), false)
+		return m, tea.Batch(probeServersCmd(m.cfg), statusClearCmd())
+	case "wizard":
+		if msg.err != nil {
+			return m, m.fail("Connection failed", msg.err)
+		}
+		// Save the server and continue the wizard with it.
+		if err := m.cfg.AddServer(msg.server); err != nil {
+			return m, m.fail("Could not save server", err)
+		}
+		m.wiz.server = msg.server
+		m.wiz.serverIdx = m.serverIndexByName(msg.server.Name)
+		conn, err := msg.server.Conn()
+		if err != nil {
+			return m, m.fail("Invalid server", err)
+		}
+		m.wiz.conn = conn
+		m.rebuildTree()
+		m.wiz.waitingDBs = true
+		m.wiz.afterDBsStep = wsDatabase
+		m.running = true
+		m.runLabel = "loading databases…"
+		m.runStart = time.Now()
+		m.spinner = 0
+		return m, tea.Batch(listDBsCmd(m.wiz.serverIdx, msg.server), spinnerTickCmd())
 	}
 	return m, nil
 }
 
-func (m *Model) restoreBack() (tea.Model, tea.Cmd) {
-	switch m.step {
-	case 2:
-		m.step = 1
-		m.pick = m.restoreFolderPicker()
-	case 3:
-		m.step = 2
-		m.pick = m.dumpPicker(m.rsFolder)
-	case 31:
-		m.step = 3
-		m.pick = targetPicker()
-	case 4:
-		m.step = 3
-		m.pick = targetPicker()
-	}
-	return m, nil
-}
-
-func (m *Model) restoreFolderPicker() picker {
-	var items []pickItem
-	for _, f := range m.folders {
-		if len(f.Dumps) == 0 {
-			continue
-		}
-		items = append(items, pickItem{
-			label: f.Name, value: f.Path,
-			hint: fmt.Sprintf("%d backup(s) · últ %s", len(f.Dumps), f.Dumps[0].ModTime.Format("2006-01-02")),
-		})
-	}
-	return picker{title: "carpeta de backups", items: items}
-}
-
-func (m *Model) dumpPicker(folderPath string) picker {
-	var items []pickItem
-	for _, f := range m.folders {
-		if f.Path != folderPath {
-			continue
-		}
-		for _, d := range f.Dumps {
-			mark := pickMarkValid
-			if !d.Valid {
-				mark = pickMarkInvalid
+func (m *Model) handleLogEvent(msg logEventMsg) (tea.Model, tea.Cmd) {
+	if !msg.done {
+		if msg.line != "" {
+			m.logLines = append(m.logLines, msg.line)
+			if len(m.logLines) > 500 {
+				m.logLines = m.logLines[len(m.logLines)-500:]
 			}
-			items = append(items, pickItem{
-				label: d.Name, value: d.Path, mark: mark,
-				hint: fmt.Sprintf("%s · %s", humanSize(d.SizeBytes), d.ModTime.Format("2006-01-02 15:04")),
-			})
+		}
+		if m.logCh != nil {
+			return m, waitForLog(m.logCh)
+		}
+		return m, nil
+	}
+	// Terminal event: the operation finished.
+	m.running = false
+	m.streaming = false
+	m.logCh = nil
+	switch msg.kind {
+	case "dump":
+		if msg.err != nil {
+			return m, m.fail("Backup failed", msg.err)
+		}
+		extra := ""
+		if msg.dumpRes.Warnings > 0 {
+			extra = fmt.Sprintf(" · %d warning(s)", msg.dumpRes.Warnings)
+		}
+		if msg.seqDB != "" {
+			if berr := naming.BumpSeq(msg.seqDB); berr != nil {
+				m.setStatus(fmt.Sprintf("⚠ backup finished — could not advance the sequence counter: %s", berr), true)
+				return m, tea.Batch(scanCmd(m.cfg), statusClearCmd())
+			}
+		}
+		m.setStatus(fmt.Sprintf("✓ backup finished in %s — %s%s",
+			msg.dumpRes.Elapsed.Round(time.Second), filepath.Base(msg.dumpRes.File), extra), false)
+	case "restore":
+		if msg.err != nil {
+			return m, m.fail("Restore failed", msg.err)
+		}
+		if msg.restoreRes.Status == "warnings" {
+			m.setStatus(fmt.Sprintf("⚠ restore finished with %d warning(s) — %d tables in '%s'",
+				msg.restoreRes.Warnings, msg.restoreRes.Tables, msg.target), true)
+		} else {
+			m.setStatus(fmt.Sprintf("✓ restore finished in %s — %d tables in '%s'",
+				msg.restoreRes.Elapsed.Round(time.Second), msg.restoreRes.Tables, msg.target), false)
 		}
 	}
-	return picker{title: "backup (↑ más reciente)", items: items}
+	return m, tea.Batch(scanCmd(m.cfg), probeServersCmd(m.cfg), statusClearCmd())
 }
 
-func targetPicker() picker {
-	return picker{title: "destino del restore", items: []pickItem{
-		{label: "Crear una base de datos nueva", value: "create"},
-		{label: "Reemplazar una base existente", value: "replace"},
+// ── wizard: entry points ─────────────────────────────────────────────────────
+
+// startGuidedWizard starts the fully guided workflow at the server step.
+func (m *Model) startGuidedWizard() (tea.Model, tea.Cmd) {
+	m.wiz = wizard{active: true, step: wsServer, serverIdx: -1}
+	m.wiz.pick = m.serverPicker()
+	m.scr = screenWizard
+	return m, nil
+}
+
+// startBackupForServer starts the backup flow for a server: pick a database.
+func (m *Model) startBackupForServer(idx int) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return m.startGuidedWizard()
+	}
+	m.wiz = wizard{active: true, step: wsServer, serverIdx: idx, server: m.cfg.Servers[idx], op: wizOpBackup}
+	m.scr = screenWizard
+	return m, m.wizLoadDBs(wsDatabase)
+}
+
+// startBackupForDB starts the backup flow with server and database preset.
+func (m *Model) startBackupForDB(idx int, db string) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return m.startGuidedWizard()
+	}
+	m.wiz = wizard{active: true, step: wsOptions, serverIdx: idx, server: m.cfg.Servers[idx], op: wizOpBackup, db: db}
+	conn, err := m.wiz.server.Conn()
+	if err != nil {
+		return m, m.fail("Invalid server", err)
+	}
+	m.wiz.conn = conn
+	m.initBackup()
+	m.scr = screenWizard
+	return m, nil
+}
+
+// startRestoreForServer starts the restore flow for a server: pick a dump
+// file first, then the target database.
+func (m *Model) startRestoreForServer(idx int) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return m.startGuidedWizard()
+	}
+	m.wiz = wizard{active: true, step: wsDumpPick, serverIdx: idx, server: m.cfg.Servers[idx], op: wizOpRestore}
+	conn, err := m.wiz.server.Conn()
+	if err != nil {
+		return m, m.fail("Invalid server", err)
+	}
+	m.wiz.conn = conn
+	m.scr = screenWizard
+	m.openDumpBrowser()
+	return m, nil
+}
+
+// startRestoreForDB starts the restore flow with the target database preset.
+func (m *Model) startRestoreForDB(idx int, db string) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return m.startGuidedWizard()
+	}
+	m.wiz = wizard{active: true, step: wsDumpPick, serverIdx: idx, server: m.cfg.Servers[idx], op: wizOpRestore, db: db}
+	conn, err := m.wiz.server.Conn()
+	if err != nil {
+		return m, m.fail("Invalid server", err)
+	}
+	m.wiz.conn = conn
+	// The target database exists by definition; make sure it is in the
+	// cached list so targetExists() resolves correctly.
+	m.wiz.dbs = m.serverDBs[idx]
+	if !m.wiz.targetExists() {
+		m.wiz.dbs = append(append([]string{}, m.wiz.dbs...), db)
+	}
+	m.scr = screenWizard
+	m.openDumpBrowser()
+	return m, nil
+}
+
+// startRestoreForDump starts the restore flow with the dump file preset:
+// pick the target server, then the target database.
+func (m *Model) startRestoreForDump(path string) (tea.Model, tea.Cmd) {
+	m.wiz = wizard{active: true, step: wsServer, serverIdx: -1, op: wizOpRestore, rsDump: path}
+	m.wiz.pick = m.serverPicker()
+	m.scr = screenWizard
+	return m, nil
+}
+
+// startOpChoiceForDB opens the operation choice (backup/restore) for a
+// database node, loading the database list first when needed.
+func (m *Model) startOpChoiceForDB(idx int, db string) (tea.Model, tea.Cmd) {
+	if idx < 0 || idx >= len(m.cfg.Servers) {
+		return m.startGuidedWizard()
+	}
+	m.wiz = wizard{active: true, step: wsOperation, serverIdx: idx, server: m.cfg.Servers[idx], db: db}
+	conn, err := m.wiz.server.Conn()
+	if err != nil {
+		return m, m.fail("Invalid server", err)
+	}
+	m.wiz.conn = conn
+	m.wiz.dbs = m.serverDBs[idx]
+	m.wiz.pick = operationPicker()
+	m.scr = screenWizard
+	if m.wiz.dbs == nil {
+		// Database list not cached yet: load it, then show the operation step.
+		m.wiz.step = wsServer
+		return m, m.wizLoadDBs(wsOperation)
+	}
+	return m, nil
+}
+
+// wizLoadDBs loads the databases of the wizard's server and then enters
+// afterStep. It opens the SSH tunnel first when configured.
+func (m *Model) wizLoadDBs(afterStep wizStep) tea.Cmd {
+	m.wiz.waitingDBs = true
+	m.wiz.afterDBsStep = afterStep
+	m.running = true
+	m.runLabel = "loading databases…"
+	m.runStart = time.Now()
+	m.spinner = 0
+	s := m.wiz.server
+	if s.SSHAlias != "" {
+		conn, err := s.Conn()
+		if err == nil && !tunnel.IsUp(conn.Host, conn.Port) {
+			m.runLabel = "opening SSH tunnel…"
+			return tea.Batch(ensureTunnelCmd(m.wiz.serverIdx, s), spinnerTickCmd())
+		}
+	}
+	return tea.Batch(listDBsCmd(m.wiz.serverIdx, s), spinnerTickCmd())
+}
+
+// ── wizard: pickers ──────────────────────────────────────────────────────────
+
+func (m *Model) serverPicker() picker {
+	items := make([]pickItem, 0, len(m.cfg.Servers)+2)
+	for i, s := range m.cfg.Servers {
+		hint := s.Label()
+		if s.SSHAlias != "" {
+			hint += " via SSH tunnel"
+		}
+		items = append(items, pickItem{label: s.Name, value: fmt.Sprintf("srv:%d", i), hint: hint})
+	}
+	items = append(items,
+		pickItem{label: "Local default (localhost:5432)", value: "local", hint: "ephemeral, not saved"},
+		pickItem{label: "Enter connection URI…", value: "__uri__", hint: "postgres://user:password@host:5432/dbname"},
+	)
+	return picker{title: "Select the PostgreSQL server", items: items}
+}
+
+// dbPicker builds the database picker for the wizard. includeNew adds the
+// "create new database" entry (restore flows only).
+func (m *Model) dbPicker() picker {
+	items := make([]pickItem, 0, len(m.wiz.dbs)+1)
+	for _, db := range m.wiz.dbs {
+		items = append(items, pickItem{label: db, value: db})
+	}
+	if m.wiz.op == wizOpRestore {
+		items = append(items, pickItem{label: "➕ Create a new database…", value: "__new__", hint: "the database is created before the restore"})
+	}
+	title := "Select the database to back up"
+	if m.wiz.op == wizOpRestore {
+		title = "Select the target database"
+	}
+	return picker{title: title, items: items}
+}
+
+func operationPicker() picker {
+	return picker{title: "Select the operation", items: []pickItem{
+		{label: "Backup this database…", value: "backup", hint: "dump the database to a file on disk (pg_dump)"},
+		{label: "Restore into this database…", value: "restore", hint: "load a dump file into the database (pg_restore)"},
 	}}
 }
 
-func dbsPicker(title string, dbs []string) picker {
-	items := make([]pickItem, len(dbs))
-	for i, d := range dbs {
-		items[i] = pickItem{label: d, value: d}
+// ── wizard: step logic ───────────────────────────────────────────────────────
+
+func (m *Model) handleWizardKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.wiz.step {
+	case wsServer, wsDatabase, wsOperation:
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc":
+			return m.cancelFlow()
+		case "up", "k":
+			m.wiz.pick.move(-1)
+		case "down", "j":
+			m.wiz.pick.move(1)
+		case "left", "h":
+			return m.wizBack()
+		case "enter":
+			return m.wizSelect()
+		}
+	case wsOptions:
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc":
+			return m.cancelFlow()
+		case "up", "k":
+			if m.wiz.optCursor > 0 {
+				m.wiz.optCursor--
+			}
+		case "down", "j":
+			if m.wiz.optCursor < len(m.wiz.opts)-1 {
+				m.wiz.optCursor++
+			}
+		case "left", "h":
+			if f := m.curOptField(); f != nil && f.kind == optEnum {
+				m.optCycle(f, -1)
+				return m, nil
+			}
+			return m.wizBack()
+		case "right", "l":
+			if f := m.curOptField(); f != nil && f.kind == optEnum {
+				m.optCycle(f, 1)
+			}
+		case "enter", " ":
+			return m, m.optActivate()
+		case "s":
+			m.wiz.history = append(m.wiz.history, wsOptions)
+			m.wiz.step = wsConfirm
+		}
+	case wsConfirm:
+		switch msg.String() {
+		case "ctrl+c":
+			return m, tea.Quit
+		case "esc", "left", "h":
+			return m.wizBack()
+		case "enter":
+			return m.wizRun()
+		}
 	}
-	return picker{title: title, items: items}
+	return m, nil
+}
+
+// wizSelect handles enter on the server/database/operation pickers.
+func (m *Model) wizSelect() (tea.Model, tea.Cmd) {
+	it := m.wiz.pick.current()
+	switch m.wiz.step {
+	case wsServer:
+		switch {
+		case strings.HasPrefix(it.value, "srv:"):
+			idx, _ := strconv.Atoi(strings.TrimPrefix(it.value, "srv:"))
+			if idx < 0 || idx >= len(m.cfg.Servers) {
+				return m, nil
+			}
+			m.wiz.serverIdx = idx
+			m.wiz.server = m.cfg.Servers[idx]
+		case it.value == "local":
+			m.wiz.serverIdx = -1
+			m.wiz.server = config.Server{Name: "local (ephemeral)", Host: "localhost", Port: "5432", User: "postgres"}
+		case it.value == "__uri__":
+			m.startInput(inpWizardURI, "postgres://user:password@host:5432/dbname", "")
+			return m, nil
+		default:
+			return m, nil
+		}
+		conn, err := m.wiz.server.Conn()
+		if err != nil {
+			return m, m.fail("Invalid server", err)
+		}
+		m.wiz.conn = conn
+		// Dump-initiated restore already has its dump; the database step
+		// chooses the target. All other flows choose the source/target db.
+		return m, m.wizLoadDBs(wsDatabase)
+	case wsDatabase:
+		if it.value == "__new__" {
+			m.startInput(inpNewDBName, "name of the new database", "")
+			return m, nil
+		}
+		m.wiz.db = it.value
+		switch m.wiz.op {
+		case wizOpNone:
+			m.wiz.history = append(m.wiz.history, wsDatabase)
+			m.wiz.step = wsOperation
+			m.wiz.pick = operationPicker()
+		case wizOpBackup:
+			m.initBackup()
+			m.wiz.history = append(m.wiz.history, wsDatabase)
+			m.wiz.step = wsOptions
+		case wizOpRestore:
+			if m.wiz.rsDump == "" {
+				m.wiz.history = append(m.wiz.history, wsDatabase)
+				m.wiz.step = wsDumpPick
+				m.openDumpBrowser()
+			} else {
+				m.initRestore()
+				m.wiz.history = append(m.wiz.history, wsDatabase)
+				m.wiz.step = wsOptions
+			}
+		}
+	case wsOperation:
+		if it.value == "backup" {
+			m.wiz.op = wizOpBackup
+			m.initBackup()
+			m.wiz.history = append(m.wiz.history, wsOperation)
+			m.wiz.step = wsOptions
+		} else {
+			m.wiz.op = wizOpRestore
+			if m.wiz.rsDump == "" {
+				m.wiz.history = append(m.wiz.history, wsOperation)
+				m.wiz.step = wsDumpPick
+				m.openDumpBrowser()
+			} else {
+				m.initRestore()
+				m.wiz.history = append(m.wiz.history, wsOperation)
+				m.wiz.step = wsOptions
+			}
+		}
+	}
+	return m, nil
+}
+
+// wizBack navigates one step back using the history stack.
+func (m *Model) wizBack() (tea.Model, tea.Cmd) {
+	if len(m.wiz.history) == 0 {
+		return m.cancelFlow()
+	}
+	prev := m.wiz.history[len(m.wiz.history)-1]
+	m.wiz.history = m.wiz.history[:len(m.wiz.history)-1]
+	m.wiz.step = prev
+	switch prev {
+	case wsServer:
+		m.wiz.pick = m.serverPicker()
+	case wsDatabase:
+		m.wiz.pick = m.dbPicker()
+	case wsOperation:
+		m.wiz.pick = operationPicker()
+	case wsOptions:
+		// options are rebuilt on entry; keep the current ones
+	}
+	return m, nil
+}
+
+func (m *Model) cancelFlow() (tea.Model, tea.Cmd) {
+	m.wiz.active = false
+	m.browser = nil
+	m.browserPurpose = bpNone
+	m.scr = screenTree
+	m.input.Blur()
+	m.inputPurpose = inpNone
+	m.setStatus("canceled", false)
+	return m, statusClearCmd()
+}
+
+// ── wizard: backup / restore initialization ─────────────────────────────────
+
+// initBackup prepares the backup options form with reasonable defaults.
+func (m *Model) initBackup() {
+	m.wiz.bkDir = m.cfg.BackupDir
+	tmpl := naming.Template(m.wiz.db)
+	if tmpl == "" {
+		tmpl = naming.DefaultTemplate("")
+	}
+	m.wiz.bkTemplate = tmpl
+	m.wiz.bkFile = m.proposeDumpName()
+	m.wiz.bkOpts = pg.DumpOptions{Compression: -1}
+	if strings.Contains(tmpl, "{seq}") {
+		m.wiz.seqDB = m.wiz.db
+	} else {
+		m.wiz.seqDB = ""
+	}
+	m.wiz.opts = buildBackupOpts()
+	m.wiz.optCursor = 0
+}
+
+// proposeDumpName renders the default dump file name from the template.
+func (m *Model) proposeDumpName() string {
+	seq := naming.Seq(m.wiz.db) + 1
+	return naming.Render(m.wiz.bkTemplate, m.wiz.db, "", time.Now(), seq)
+}
+
+// initRestore prepares the restore options form with reasonable defaults.
+func (m *Model) initRestore() {
+	m.wiz.rsOpts = pg.RestoreOptions{
+		NoOwner:           true,
+		NoPrivileges:      true,
+		SingleTransaction: true,
+		Jobs:              -1,
+	}
+	m.wiz.rsModeIdx = 0
+	m.wiz.opts = buildRestoreOpts(m.wiz.targetExists())
+	m.wiz.optCursor = 0
+}
+
+// ── wizard: options form ─────────────────────────────────────────────────────
+
+func (m *Model) curOptField() *optField {
+	if m.wiz.optCursor < 0 || m.wiz.optCursor >= len(m.wiz.opts) {
+		return nil
+	}
+	return &m.wiz.opts[m.wiz.optCursor]
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// optDisplayValue resolves the current display value of an options row.
+func (m *Model) optDisplayValue(f *optField) string {
+	w := &m.wiz
+	switch f.key {
+	case "bkFormat":
+		return "custom (pg_dump -F c)"
+	case "bkDir":
+		return w.bkDir
+	case "bkFile":
+		return w.bkFile
+	case "bkTemplate":
+		return w.bkTemplate
+	case "bkCompression":
+		if w.bkOpts.Compression < 0 {
+			return "default"
+		}
+		return strconv.Itoa(w.bkOpts.Compression)
+	case "bkSchemaOnly":
+		return boolStr(w.bkOpts.SchemaOnly)
+	case "bkDataOnly":
+		return boolStr(w.bkOpts.DataOnly)
+	case "bkNoOwner":
+		return boolStr(w.bkOpts.NoOwner)
+	case "bkNoPrivileges":
+		return boolStr(w.bkOpts.NoPrivileges)
+	case "rsDump":
+		return w.rsDump
+	case "rsTarget":
+		return fmt.Sprintf("%s  on %s", w.db, w.server.Name)
+	case "rsMode":
+		if !w.targetExists() {
+			return "create new database"
+		}
+		if w.rsModeIdx == 1 {
+			return "drop & recreate first"
+		}
+		return "into existing database"
+	case "rsClean":
+		return boolStr(w.rsOpts.Clean)
+	case "rsIfExists":
+		return boolStr(w.rsOpts.IfExists)
+	case "rsSingleTx":
+		return boolStr(w.rsOpts.SingleTransaction)
+	case "rsExitOnError":
+		return boolStr(w.rsOpts.ExitOnError)
+	case "rsNoOwner":
+		return boolStr(w.rsOpts.NoOwner)
+	case "rsNoPrivileges":
+		return boolStr(w.rsOpts.NoPrivileges)
+	case "rsJobs":
+		if w.rsOpts.Jobs < 0 {
+			return "default"
+		}
+		return strconv.Itoa(w.rsOpts.Jobs)
+	}
+	return ""
+}
+
+// optActivate handles enter/space on an options row.
+func (m *Model) optActivate() tea.Cmd {
+	f := m.curOptField()
+	if f == nil {
+		return nil
+	}
+	switch f.kind {
+	case optBool:
+		m.optToggle(f.key)
+		return nil
+	case optEnum:
+		m.optCycle(f, 1)
+		return nil
+	case optText:
+		m.startInput(inpOptText, f.label, m.optDisplayValue(f))
+		return nil
+	case optDir:
+		m.browser = newFileBrowser("Select output directory", m.wiz.bkDir, browseDir, "")
+		m.browserPurpose = bpBkDir
+		return nil
+	case optFile:
+		m.openDumpBrowser()
+		return nil
+	}
+	return nil
+}
+
+// optToggle flips a boolean option.
+func (m *Model) optToggle(key string) {
+	w := &m.wiz
+	switch key {
+	case "bkSchemaOnly":
+		w.bkOpts.SchemaOnly = !w.bkOpts.SchemaOnly
+	case "bkDataOnly":
+		w.bkOpts.DataOnly = !w.bkOpts.DataOnly
+	case "bkNoOwner":
+		w.bkOpts.NoOwner = !w.bkOpts.NoOwner
+	case "bkNoPrivileges":
+		w.bkOpts.NoPrivileges = !w.bkOpts.NoPrivileges
+	case "rsClean":
+		w.rsOpts.Clean = !w.rsOpts.Clean
+	case "rsIfExists":
+		w.rsOpts.IfExists = !w.rsOpts.IfExists
+	case "rsSingleTx":
+		w.rsOpts.SingleTransaction = !w.rsOpts.SingleTransaction
+	case "rsExitOnError":
+		w.rsOpts.ExitOnError = !w.rsOpts.ExitOnError
+	case "rsNoOwner":
+		w.rsOpts.NoOwner = !w.rsOpts.NoOwner
+	case "rsNoPrivileges":
+		w.rsOpts.NoPrivileges = !w.rsOpts.NoPrivileges
+	}
+}
+
+// optCycle cycles an enum option by direction d (+1/-1).
+func (m *Model) optCycle(f *optField, d int) {
+	w := &m.wiz
+	cycle := func(cur int, vals []int) int {
+		i := 0
+		for j, v := range vals {
+			if v == cur {
+				i = j
+				break
+			}
+		}
+		return vals[(i+d+len(vals))%len(vals)]
+	}
+	switch f.key {
+	case "bkCompression":
+		w.bkOpts.Compression = cycle(w.bkOpts.Compression, []int{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9})
+	case "rsJobs":
+		w.rsOpts.Jobs = cycle(w.rsOpts.Jobs, []int{-1, 1, 2, 4, 8})
+	case "rsMode":
+		if w.targetExists() {
+			w.rsModeIdx = (w.rsModeIdx + d + 2) % 2
+		}
+	}
+}
+
+// ── wizard: file browser ─────────────────────────────────────────────────────
+
+func (m *Model) openDumpBrowser() {
+	start := m.cfg.BackupDir
+	if m.wiz.rsDump != "" {
+		start = filepath.Dir(m.wiz.rsDump)
+	}
+	m.browser = newFileBrowser("Select the dump file to restore", start, browseFile, ".dump")
+	m.browserPurpose = bpRsDump
+}
+
+func (m *Model) handleBrowserKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	b := m.browser
+	switch msg.String() {
+	case "ctrl+c":
+		return m, tea.Quit
+	case "esc":
+		if m.wiz.active && m.wiz.step == wsDumpPick {
+			return m.cancelFlow()
+		}
+		// Browser opened from the options form: just close it.
+		m.browser = nil
+		m.browserPurpose = bpNone
+		return m, nil
+	case "up", "k":
+		b.move(-1)
+	case "down", "j":
+		b.move(1)
+	case "left", "h", "backspace":
+		b.up()
+	case " ":
+		if b.mode == browseDir {
+			return m, m.onBrowserPick(b.dir)
+		}
+	case "enter":
+		picked, done := b.enter()
+		if done {
+			return m, m.onBrowserPick(picked)
+		}
+	}
+	return m, nil
+}
+
+// onBrowserPick applies the picked path to the wizard state and returns the
+// follow-up command, if any.
+func (m *Model) onBrowserPick(path string) tea.Cmd {
+	m.browser = nil
+	switch m.browserPurpose {
+	case bpBkDir:
+		m.wiz.bkDir = path
+		m.browserPurpose = bpNone
+		return nil
+	case bpRsDump:
+		m.browserPurpose = bpNone
+		m.wiz.rsDump = path
+		if m.wiz.db == "" {
+			// Target database not chosen yet: pick it now, loading the
+			// database list first when it is not cached.
+			m.wiz.history = append(m.wiz.history, wsDumpPick)
+			if m.wiz.dbs == nil && m.wiz.serverIdx >= 0 {
+				m.wiz.step = wsServer
+				return m.wizLoadDBs(wsDatabase)
+			}
+			m.wiz.step = wsDatabase
+			m.wiz.pick = m.dbPicker()
+			return nil
+		}
+		m.initRestore()
+		m.wiz.history = append(m.wiz.history, wsDumpPick)
+		m.wiz.step = wsOptions
+		return nil
+	}
+	return nil
+}
+
+// ── wizard: confirm & run ────────────────────────────────────────────────────
+
+// wizRun executes the configured operation with live log streaming.
+func (m *Model) wizRun() (tea.Model, tea.Cmd) {
+	w := &m.wiz
+	var label string
+	var cmd tea.Cmd
+	if w.op == wizOpBackup {
+		if err := os.MkdirAll(w.bkDir, 0o755); err != nil {
+			return m, m.fail("Backup directory not available", err)
+		}
+		label = "Backup · " + w.db
+		cmd = streamDumpCmd(m.cfg, w.conn, w.db, w.bkDir, w.bkFile, w.bkOpts, w.seqDB)
+	} else {
+		label = "Restore · " + w.db
+		cmd = streamRestoreCmd(m.cfg, w.conn, w.rsDump, w.db, w.restoreMode(), w.rsOpts)
+	}
+	m.wiz.active = false
+	m.scr = screenTree
+	return m, m.startStream(label, cmd)
+}
+
+// startStream marks the model as running and returns the batch of the
+// operation command and the spinner ticker.
+func (m *Model) startStream(label string, cmd tea.Cmd) tea.Cmd {
+	m.running = true
+	m.streaming = true
+	m.runLabel = label
+	m.runStart = time.Now()
+	m.spinner = 0
+	m.logLines = m.logLines[:0]
+	return tea.Batch(cmd, spinnerTickCmd())
 }
 
 // ── shared text input ────────────────────────────────────────────────────────
@@ -808,321 +1593,133 @@ func (m *Model) handleInputKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) submitInput(p inputPurpose, val string) (tea.Model, tea.Cmd) {
 	switch p {
-	case inpNewFolder:
-		if val == "" {
-			return m, nil
+	case inpServerURI:
+		srv, err := parseServerInput(val)
+		if err != nil {
+			return m, m.fail("Invalid server", err)
 		}
-		name := sanitizeFolder(val)
-		if name == "" || name == "__new__" || strings.Contains(name, "..") {
-			return m, m.fail("Nombre inválido", fmt.Errorf("usa letras, dígitos, '-' o '_' (sin puntos ni espacios)"))
+		m.running = true
+		m.runLabel = "testing connection…"
+		m.runStart = time.Now()
+		m.spinner = 0
+		return m, tea.Batch(testConnCmd("add", srv.Name, srv), spinnerTickCmd())
+	case inpWizardURI:
+		srv, err := parseServerInput(val)
+		if err != nil {
+			return m, m.fail("Invalid server", err)
 		}
-		path := filepath.Join(m.cfg.BackupDir, name)
-		// Defense-in-depth: reject if the join would escape BackupDir.
-		absBackup, _ := filepath.Abs(m.cfg.BackupDir)
-		absPath, _ := filepath.Abs(path)
-		if !strings.HasPrefix(absPath, absBackup+string(filepath.Separator)) {
-			return m, m.fail("Nombre inválido", fmt.Errorf("el nombre resuelve fuera del directorio de backups"))
-		}
-		if err := os.MkdirAll(path, 0o755); err != nil {
-			return m, m.fail("No se pudo crear la carpeta", err)
-		}
-		m.bkFolder = path
-		m.proposeDumpName()
-		m.step = 3
+		m.running = true
+		m.runLabel = "testing connection…"
+		m.runStart = time.Now()
+		m.spinner = 0
+		return m, tea.Batch(testConnCmd("wizard", srv.Name, srv), spinnerTickCmd())
 	case inpNewDBName:
 		if val == "" {
-			val = m.suggestedName
-		}
-		// Reject characters that PostgreSQL wouldn't accept anyway (e.g. a
-		// ".." would silently mean "current dir" to psql). Also serves as
-		// defense-in-depth for the errlog path (see commands.go).
-		if !pg.ValidIdent(val) {
-			return m, m.fail("Nombre inválido", fmt.Errorf("usa letras, dígitos, '-', '_' o '.' (sin comillas ni espacios)"))
-		}
-		m.rsTarget = val
-		if m.localDBContains(val) {
-			m.rsMode = "REPLACE"
-		} else {
-			m.rsMode = "CREATE"
-		}
-		m.step = 4
-	case inpDumpName:
-		name := naming.Sanitize(val)
-		if name == "" {
 			return m, nil
 		}
-		if !strings.HasSuffix(name, ".dump") {
-			name += ".dump"
+		if !pg.ValidIdent(val) {
+			return m, m.fail("Invalid name", fmt.Errorf("use letters, digits, '-', '_' or '.' (no quotes or spaces)"))
 		}
-		m.bkFile = name
-	case inpFolderPrefix:
-		folder := filepath.Base(m.bkFolder)
-		if err := naming.SetPrefix(folder, val); err != nil {
-			return m, m.fail("No se pudo guardar el prefijo", err)
+		m.wiz.db = val
+		if m.wiz.rsDump == "" {
+			m.wiz.history = append(m.wiz.history, wsDatabase)
+			m.wiz.step = wsDumpPick
+			m.openDumpBrowser()
+		} else {
+			m.initRestore()
+			m.wiz.history = append(m.wiz.history, wsDatabase)
+			m.wiz.step = wsOptions
 		}
-		m.proposeDumpName() // recomputar el nombre con el nuevo prefijo
-		m.setStatus("✓ prefijo guardado para '"+folder+"'", false)
-		return m, statusClearCmd()
-	case inpTemplate:
-		if err := naming.SetTemplate(m.bkDB, val); err != nil {
-			return m, m.fail("No se pudo guardar la plantilla", err)
+	case inpOptText:
+		f := m.curOptField()
+		if f == nil {
+			return m, nil
 		}
-		m.proposeDumpName() // recomputar el nombre con la nueva plantilla
-		m.setStatus("✓ plantilla guardada para '"+m.bkDB+"'", false)
-		return m, statusClearCmd()
-	case inpConfigField:
-		if m.cfgCursor >= 0 && m.cfgCursor < len(m.cfgFields) {
-			f := m.cfgFields[m.cfgCursor]
-			if verr := validateConfigField(f.section, f.label, val); verr != nil {
-				return m, m.fail("Valor inválido", verr)
+		switch f.key {
+		case "bkFile":
+			name := naming.Sanitize(val)
+			if name == "" {
+				return m, nil
 			}
-			f.set(m.cfg, val)
-			if err := m.cfg.Save(); err != nil {
-				return m, m.fail("No se pudo guardar", err)
+			if !strings.HasSuffix(name, ".dump") {
+				name += ".dump"
 			}
-			m.setStatus("✓ configuración guardada", false)
+			m.wiz.bkFile = name
+		case "bkTemplate":
+			if err := naming.SetTemplate(m.wiz.db, val); err != nil {
+				return m, m.fail("Could not save template", err)
+			}
+			m.wiz.bkTemplate = val
+			if m.wiz.bkTemplate == "" {
+				m.wiz.bkTemplate = naming.DefaultTemplate("")
+			}
+			m.wiz.bkFile = m.proposeDumpName()
+			if strings.Contains(m.wiz.bkTemplate, "{seq}") {
+				m.wiz.seqDB = m.wiz.db
+			} else {
+				m.wiz.seqDB = ""
+			}
+			m.setStatus("✓ template saved for '"+m.wiz.db+"'", false)
 			return m, statusClearCmd()
 		}
 	}
 	return m, nil
 }
 
-// validateConfigField rejects values that would either confuse libpq or be
-// outright dangerous if they ever reached a subprocess argv (e.g. an SSH
-// alias that ssh would parse as an option). Mirrors the allowlist in
-// internal/pg and internal/tunnel.
-func validateConfigField(section, label, val string) error {
-	switch label {
-	case "host":
-		if !pg.ValidHost(val) {
-			return fmt.Errorf("host inválido: %q", val)
-		}
-	case "puerto", "puerto túnel", "puerto remoto":
-		if !pg.ValidPort(val) {
-			return fmt.Errorf("puerto inválido: %q (debe ser 1-65535)", val)
-		}
-	case "usuario":
-		if !pg.ValidIdent(val) {
-			return fmt.Errorf("usuario inválido: %q", val)
-		}
-	case "alias SSH":
-		if !tunnel.ValidAlias(val) {
-			return fmt.Errorf("alias SSH inválido: %q (no puede empezar con '-' ni contener espacios)", val)
-		}
-	case "password":
-		// passwords can legitimately contain almost anything; reject only
-		// the characters that would break the shell-format Save().
-		if strings.ContainsAny(val, "\n\r\x00") {
-			return fmt.Errorf("la contraseña no puede contener saltos de línea")
-		}
+// parseServerInput parses user input into a server: either a libpq URI
+// (postgres://...) or a plain host name (with optional :port).
+func parseServerInput(val string) (config.Server, error) {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return config.Server{}, fmt.Errorf("empty input")
 	}
-	// "carpeta" (BackupDir) is left to filepath expansion.
-	return nil
+	var srv config.Server
+	if strings.Contains(val, "://") {
+		conn, err := config.ParseURI(val)
+		if err != nil {
+			return srv, err
+		}
+		srv = config.Server{Name: conn.Host, URI: val}
+	} else {
+		host, port := val, ""
+		if i := strings.LastIndex(val, ":"); i > 0 {
+			host, port = val[:i], val[i+1:]
+		}
+		if !pg.ValidHost(host) {
+			return srv, fmt.Errorf("invalid host: %q", host)
+		}
+		if port != "" && !pg.ValidPort(port) {
+			return srv, fmt.Errorf("invalid port: %q", port)
+		}
+		srv = config.Server{Name: host, Host: host, Port: port, User: "postgres"}
+	}
+	if srv.Name == "" {
+		srv.Name = "server"
+	}
+	return srv, nil
 }
 
-// ── config screen ────────────────────────────────────────────────────────────
-
-func (m *Model) openConfig() {
-	m.scr = screenConfig
-	m.cfgCursor = 0
-	m.buildCfgFields()
-}
-
-func (m *Model) buildCfgFields() {
-	m.cfgFields = []cfgField{
-		{"LOCAL", "host", func(c *config.Config) string { return c.Local.Host }, func(c *config.Config, v string) { c.Local.Host = v }, false},
-		{"LOCAL", "puerto", func(c *config.Config) string { return c.Local.Port }, func(c *config.Config, v string) { c.Local.Port = v }, false},
-		{"LOCAL", "usuario", func(c *config.Config) string { return c.Local.User }, func(c *config.Config, v string) { c.Local.User = v }, false},
-		{"LOCAL", "password", func(c *config.Config) string { return c.Local.Pass }, func(c *config.Config, v string) { c.Local.Pass = v }, true},
-		{"PROD", "alias SSH", func(c *config.Config) string { return c.ProdSSH }, func(c *config.Config, v string) { c.ProdSSH = v }, false},
-		{"PROD", "puerto túnel", func(c *config.Config) string { return c.Prod.Port }, func(c *config.Config, v string) { c.Prod.Port = v }, false},
-		{"PROD", "usuario", func(c *config.Config) string { return c.Prod.User }, func(c *config.Config, v string) { c.Prod.User = v }, false},
-		{"PROD", "password", func(c *config.Config) string { return c.Prod.Pass }, func(c *config.Config, v string) { c.Prod.Pass = v }, true},
-		{"BACKUPS", "carpeta", func(c *config.Config) string { return c.BackupDir }, func(c *config.Config, v string) { c.BackupDir = v }, false},
-	}
-}
-
-func (m *Model) handleConfigKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.input.Focused() {
-		return m.handleInputKey(msg)
-	}
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "esc", "q":
-		m.scr = screenDashboard
-		return m, tea.Batch(statusCmd(m.cfg), scanCmd(m.cfg))
-	case "up", "k":
-		if m.cfgCursor > 0 {
-			m.cfgCursor--
+// serverIndexByName returns the index of a configured server by name, or -1.
+func (m *Model) serverIndexByName(name string) int {
+	for i, s := range m.cfg.Servers {
+		if s.Name == name {
+			return i
 		}
-	case "down", "j":
-		if m.cfgCursor < len(m.cfgFields)-1 {
-			m.cfgCursor++
-		}
-	case "enter":
-		f := m.cfgFields[m.cfgCursor]
-		m.startInput(inpConfigField, f.label, f.get(m.cfg))
-	case "l":
-		return m, testConnCmd("Local", m.cfg.Local)
-	case "p":
-		return m, testConnCmd("Producción", m.cfg.Prod)
 	}
-	return m, nil
+	return -1
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-
-func (m *Model) startRun(label string, cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	m.running = true
-	m.streaming = false
-	m.runLabel = label
-	m.runStart = time.Now()
-	m.spinner = 0
-	return m, tea.Batch(cmd, spinnerTickCmd())
-}
-
-func (m *Model) startStream(label string, cmd tea.Cmd) (tea.Model, tea.Cmd) {
-	m.running = true
-	m.streaming = true
-	m.runLabel = label
-	m.runStart = time.Now()
-	m.spinner = 0
-	m.logLines = m.logLines[:0]
-	return m, tea.Batch(cmd, spinnerTickCmd())
-}
 
 func (m *Model) fail(title string, err error) tea.Cmd {
 	m.errTitle = title
 	m.errText = err.Error()
 	m.modal = modalError
+	m.running = false
 	return nil
-}
-
-func (m *Model) cancelFlow() (tea.Model, tea.Cmd) {
-	m.scr = screenDashboard
-	m.step = 0
-	m.input.Blur()
-	m.inputPurpose = inpNone
-	m.setStatus("cancelado", false)
-	return m, statusClearCmd()
 }
 
 func (m *Model) setStatus(s string, isErr bool) {
 	m.status = s
 	m.statusErr = isErr
-}
-
-func (m *Model) moveCursor(d int) {
-	n := len(m.visible)
-	if n == 0 {
-		return
-	}
-	m.cursor = (m.cursor + d + n) % n
-}
-
-func (m *Model) skipHeaderForward() {
-	for m.cursor < len(m.visible)-1 && m.visible[m.cursor].isHeader {
-		m.cursor++
-	}
-}
-
-func (m *Model) curItem() *dashItem {
-	if m.cursor < 0 || m.cursor >= len(m.visible) {
-		return nil
-	}
-	return &m.visible[m.cursor]
-}
-
-func (m *Model) curDump() *backups.Dump {
-	it := m.curItem()
-	if it == nil || it.isHeader {
-		return nil
-	}
-	return &it.dump
-}
-
-func (m *Model) folderCount(name string) int {
-	for _, f := range m.folders {
-		if f.Name == name {
-			return len(f.Dumps)
-		}
-	}
-	return 0
-}
-
-// localDBContains reports whether the user-supplied db name matches one of
-// the local databases. The comparison is case-insensitive because
-// PostgreSQL folds unquoted identifiers to lower case, so "ShopDB" and
-// "shopdb" would otherwise create two distinct databases.
-func (m *Model) localDBContains(name string) bool {
-	for _, d := range m.localDBs {
-		if strings.EqualFold(d, name) {
-			return true
-		}
-	}
-	return false
-}
-
-// selectDumpByPath mueve el cursor al dump con esa ruta (expandiendo su carpeta
-// si está contraída). Se usa para resaltar el backup recién creado.
-func (m *Model) selectDumpByPath(path string) {
-	for _, f := range m.folders {
-		for _, d := range f.Dumps {
-			if d.Path == path {
-				delete(m.collapsed, f.Name) // asegurar expandida
-				m.rebuildVisible()
-				for i, it := range m.visible {
-					if !it.isHeader && it.dump.Path == path {
-						m.cursor = i
-						return
-					}
-				}
-				return
-			}
-		}
-	}
-}
-
-func (m *Model) rebuildVisible() {
-	m.visible = m.visible[:0]
-	for _, f := range m.folders {
-		m.visible = append(m.visible, dashItem{isHeader: true, folder: f.Name})
-		if m.collapsed[f.Name] {
-			continue
-		}
-		for _, d := range f.Dumps {
-			m.visible = append(m.visible, dashItem{folder: f.Name, dump: d})
-		}
-	}
-	if m.cursor >= len(m.visible) {
-		m.cursor = len(m.visible) - 1
-	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-}
-
-// sanitizeFolder keeps only filename-safe characters (letters, digits, - _).
-// Spaces become hyphens. Dot is intentionally NOT allowed so the result
-// cannot contain ".." and slip out of the parent directory when joined with
-// BackupDir. Names that sanitize to empty, to ".", to "..", or to the
-// reserved sentinel "__new__" are rejected by the caller.
-func sanitizeFolder(s string) string {
-	s = strings.ReplaceAll(strings.TrimSpace(s), " ", "-")
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r == '-' || r == '_',
-			r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-func suggestLocalName(dumpPath string) string {
-	base := strings.TrimSuffix(filepath.Base(dumpPath), ".dump")
-	base = tsSuffix.ReplaceAllString(base, "")
-	return base + "_local"
 }

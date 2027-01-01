@@ -1,5 +1,5 @@
 // Package pg wraps the PostgreSQL CLI tools (psql, pg_dump, pg_restore) with
-// the same behaviour the original bash pgflow had: custom-format dumps,
+// the same behaviour the original upstream bash version had: custom-format dumps,
 // single-transaction restores, integrity checks, and human-friendly error
 // translation. Dumps and restores stream their --verbose output line by line.
 package pg
@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ander0code/pgflow/internal/config"
+	"github.com/stauhardt/pgflower/internal/config"
 )
 
 // run executes a command capturing stdout/stderr. A nil environ inherits the
@@ -68,7 +68,7 @@ func runStreaming(cmd *exec.Cmd, buf *bytes.Buffer, onLine func(string)) error {
 }
 
 // env returns the environment for a libpq tool, setting PGPASSWORD only when a
-// password is configured. Empty password → fall back to ~/.pgpass.
+// password is configured. Empty password means falling back to ~/.pgpass.
 func env(pass string) []string {
 	e := os.Environ()
 	if pass != "" {
@@ -78,21 +78,21 @@ func env(pass string) []string {
 }
 
 // psqlArgs builds the argv for a libpq CLI invocation. Each field is
-// validated against a strict allowlist so a misconfigured ~/.pgflow.conf
+// validated against a strict allowlist so a misconfigured ~/.pgflower.json
 // (or a shared dotfiles repo) cannot smuggle extra options to psql / pg_dump
 // / pg_restore (e.g. c.Host = "-cDROP DATABASE postgres").
 func psqlArgs(c config.Conn, db string, extra ...string) ([]string, error) {
 	if !ValidHost(c.Host) {
-		return nil, fmt.Errorf("host inválido: %q", c.Host)
+		return nil, fmt.Errorf("invalid host: %q", c.Host)
 	}
 	if !ValidPort(c.Port) {
-		return nil, fmt.Errorf("puerto inválido: %q", c.Port)
+		return nil, fmt.Errorf("invalid port: %q", c.Port)
 	}
 	if !ValidIdent(c.User) {
-		return nil, fmt.Errorf("usuario inválido: %q", c.User)
+		return nil, fmt.Errorf("invalid user: %q", c.User)
 	}
 	if !ValidIdent(db) {
-		return nil, fmt.Errorf("base de datos inválida: %q", db)
+		return nil, fmt.Errorf("invalid database name: %q", db)
 	}
 	args := []string{"-w", "-h", c.Host, "-p", c.Port, "-U", c.User, "-d", db}
 	return append(args, extra...), nil
@@ -170,16 +170,30 @@ func ListDatabases(c config.Conn) ([]string, error) {
 	return dbs, nil
 }
 
+// DatabaseSize returns the on-disk size of db as a human-readable string
+// (e.g. "42 MB"), via SELECT pg_size_pretty(pg_database_size(...)).
+func DatabaseSize(c config.Conn, db string) (string, error) {
+	if !ValidIdent(db) {
+		return "", fmt.Errorf("invalid database name: %q", db)
+	}
+	q := fmt.Sprintf(`SELECT pg_size_pretty(pg_database_size('%s'));`, escapeLiteral(db))
+	out, se, err := psqlRun(c, db, "-t", "-A", "-c", q)
+	if err != nil {
+		return "", classifyConnError(se, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
 // CreateDatabase creates a new database.
 func CreateDatabase(c config.Conn, name string) error {
 	if !ValidIdent(name) {
-		return fmt.Errorf("nombre de base inválido: %q", name)
+		return fmt.Errorf("invalid database name: %q", name)
 	}
 	q := fmt.Sprintf(`CREATE DATABASE "%s";`, escapeIdent(name))
 	_, se, err := psqlRun(c, "postgres", "-c", q)
 	if err != nil {
 		if strings.Contains(strings.ToLower(se), "permission denied") {
-			return fmt.Errorf("sin permiso para crear la base (el usuario necesita rol CREATEDB)")
+			return errors.New("permission denied creating database (the user needs the CREATEDB role)")
 		}
 		return errors.New(orErr(se, err))
 	}
@@ -190,14 +204,14 @@ func CreateDatabase(c config.Conn, name string) error {
 // connections to it. This is the destructive REPLACE path.
 func RecreateDatabase(c config.Conn, name string) error {
 	if !ValidIdent(name) {
-		return fmt.Errorf("nombre de base inválido: %q", name)
+		return fmt.Errorf("invalid database name: %q", name)
 	}
 	ident := escapeIdent(name)
 	lit := escapeLiteral(name)
 
 	// Best effort: terminating existing connections is a hint, not a guarantee.
 	// A failure here is reported alongside the DROP result so the user
-	// understands the cascade ("no pude cerrar conexiones" → "DROP falla").
+	// understands the cascade ("could not terminate connections" -> "DROP fails").
 	termOut, termSE, termErr := psqlRun(c, "postgres", "-c",
 		fmt.Sprintf("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='%s' AND pid <> pg_backend_pid();", lit))
 
@@ -207,16 +221,16 @@ func RecreateDatabase(c config.Conn, name string) error {
 		if strings.Contains(low, "being accessed") || strings.Contains(low, "other users") {
 			extra := ""
 			if termErr != nil {
-				extra = fmt.Sprintf(" (y pg_terminate_backend falló: %s)", firstLine(termSE))
+				extra = fmt.Sprintf(" (and pg_terminate_backend failed: %s)", firstLine(termSE))
 			}
-			return fmt.Errorf("hay conexiones activas a '%s'; ciérralas y reintenta%s", name, extra)
+			return fmt.Errorf("there are active connections to '%s'; close them and retry%s", name, extra)
 		}
-		return fmt.Errorf("no se pudo eliminar '%s': %s", name, firstLine(se))
+		return fmt.Errorf("could not drop '%s': %s", name, firstLine(se))
 	}
 
 	_, se, err = psqlRun(c, "postgres", "-c", fmt.Sprintf(`CREATE DATABASE "%s";`, ident))
 	if err != nil {
-		return fmt.Errorf("no se pudo crear '%s': %s", name, firstLine(se))
+		return fmt.Errorf("could not create '%s': %s", name, firstLine(se))
 	}
 	// termOut kept to silence the unused-var check; the result is informational
 	// and we don't want to bother the user on success.
@@ -231,15 +245,41 @@ type DumpResult struct {
 	Warnings int
 }
 
+// DumpOptions holds the optional pg_dump flags for DumpStream.
+type DumpOptions struct {
+	Compression  int  // -1 = omit flag (tool default); 0-9 = pg_dump -Z level
+	SchemaOnly   bool // pg_dump --schema-only
+	DataOnly     bool // pg_dump --data-only
+	NoOwner      bool // pg_dump --no-owner
+	NoPrivileges bool // pg_dump --no-acl
+}
+
 // DumpStream exports a database in custom format (-F c, --verbose), forwarding
 // each progress line to onLine. On failure the partial file is removed.
-func DumpStream(c config.Conn, db, outFile, errLog string, onLine func(string)) (DumpResult, error) {
+func DumpStream(c config.Conn, db, outFile, errLog string, opts DumpOptions, onLine func(string)) (DumpResult, error) {
 	if !ValidHost(c.Host) || !ValidPort(c.Port) || !ValidIdent(c.User) || !ValidIdent(db) {
-		return DumpResult{}, fmt.Errorf("campos de conexión o nombre de base inválidos")
+		return DumpResult{}, errors.New("invalid connection fields or database name")
 	}
 	start := time.Now()
-	cmd := exec.Command("pg_dump", "-h", c.Host, "-p", c.Port, "-U", c.User,
-		"-F", "c", "--verbose", "--no-password", "-f", outFile, db)
+	args := []string{"-h", c.Host, "-p", c.Port, "-U", c.User,
+		"-F", "c", "--verbose", "--no-password"}
+	if opts.Compression >= 0 {
+		args = append(args, "-Z", strconv.Itoa(opts.Compression))
+	}
+	if opts.SchemaOnly {
+		args = append(args, "--schema-only")
+	}
+	if opts.DataOnly {
+		args = append(args, "--data-only")
+	}
+	if opts.NoOwner {
+		args = append(args, "--no-owner")
+	}
+	if opts.NoPrivileges {
+		args = append(args, "--no-acl")
+	}
+	args = append(args, "-f", outFile, db)
+	cmd := exec.Command("pg_dump", args...)
 	cmd.Env = env(c.Pass)
 
 	var buf bytes.Buffer
@@ -248,12 +288,12 @@ func DumpStream(c config.Conn, db, outFile, errLog string, onLine func(string)) 
 	if werr := writeLog(errLog, buf.Bytes()); werr != nil && err == nil {
 		// The dump itself succeeded but persisting its log failed — surface
 		// this so the user is not left wondering why the .err file is missing.
-		err = fmt.Errorf("dump OK pero no pude escribir el log: %w", werr)
+		err = fmt.Errorf("dump succeeded but could not write the log: %w", werr)
 	}
 
 	if err != nil {
 		if rmErr := os.Remove(outFile); rmErr != nil && !os.IsNotExist(rmErr) {
-			err = fmt.Errorf("%w (además no pude borrar el dump parcial: %v)", err, rmErr)
+			err = fmt.Errorf("%w (and could not remove the partial dump: %v)", err, rmErr)
 		}
 		return DumpResult{Elapsed: elapsed}, classifyDumpError(buf.String(), c.User, err)
 	}
@@ -272,23 +312,57 @@ type RestoreResult struct {
 	Tables   int
 }
 
-// RestoreStream loads a custom-format dump into target using a single
-// transaction (all-or-nothing), forwarding each --verbose line to onLine. A
-// non-fatal exit (code 1) is reported as "warnings".
-func RestoreStream(c config.Conn, dumpFile, target, errLog string, onLine func(string)) (RestoreResult, error) {
+// RestoreOptions holds the optional pg_restore flags for RestoreStream.
+type RestoreOptions struct {
+	Clean             bool // pg_restore --clean
+	IfExists          bool // pg_restore --if-exists (only meaningful with Clean)
+	NoOwner           bool // pg_restore --no-owner
+	NoPrivileges      bool // pg_restore --no-acl
+	SingleTransaction bool // pg_restore --single-transaction
+	ExitOnError       bool // pg_restore --exit-on-error
+	Jobs              int  // -1 = omit flag; otherwise pg_restore -j N
+}
+
+// RestoreStream loads a custom-format dump into target, forwarding each
+// --verbose line to onLine. A non-fatal exit (code 1, without ExitOnError) is
+// reported as "warnings".
+func RestoreStream(c config.Conn, dumpFile, target, errLog string, opts RestoreOptions, onLine func(string)) (RestoreResult, error) {
 	if !ValidHost(c.Host) || !ValidPort(c.Port) || !ValidIdent(c.User) || !ValidIdent(target) {
-		return RestoreResult{}, fmt.Errorf("campos de conexión o base destino inválidos")
+		return RestoreResult{}, errors.New("invalid connection fields or target database")
 	}
 	start := time.Now()
-	cmd := exec.Command("pg_restore", "-h", c.Host, "-p", c.Port, "-U", c.User,
-		"-d", target, "-F", "c", "--verbose", "--no-owner", "--no-privileges", "--single-transaction", dumpFile)
+	args := []string{"-h", c.Host, "-p", c.Port, "-U", c.User,
+		"-d", target, "-F", "c", "--verbose", "--no-password"}
+	if opts.Clean {
+		args = append(args, "--clean")
+	}
+	if opts.IfExists {
+		args = append(args, "--if-exists")
+	}
+	if opts.NoOwner {
+		args = append(args, "--no-owner")
+	}
+	if opts.NoPrivileges {
+		args = append(args, "--no-acl")
+	}
+	if opts.SingleTransaction {
+		args = append(args, "--single-transaction")
+	}
+	if opts.ExitOnError {
+		args = append(args, "--exit-on-error")
+	}
+	if opts.Jobs >= 0 {
+		args = append(args, "-j", strconv.Itoa(opts.Jobs))
+	}
+	args = append(args, dumpFile)
+	cmd := exec.Command("pg_restore", args...)
 	cmd.Env = env(c.Pass)
 
 	var buf bytes.Buffer
 	err := runStreaming(cmd, &buf, onLine)
 	elapsed := time.Since(start)
 	if werr := writeLog(errLog, buf.Bytes()); werr != nil && err == nil {
-		err = fmt.Errorf("restore OK pero no pude escribir el log: %w", werr)
+		err = fmt.Errorf("restore succeeded but could not write the log: %w", werr)
 	}
 
 	res := RestoreResult{Elapsed: elapsed}
@@ -297,7 +371,7 @@ func RestoreStream(c config.Conn, dumpFile, target, errLog string, onLine func(s
 		res.Tables = CountTables(c, target)
 		return res, nil
 	}
-	if exitCode(err) == 1 {
+	if exitCode(err) == 1 && !opts.ExitOnError {
 		res.Status = "warnings"
 		res.Warnings = countMatches(buf.String(), "error:", "ERROR")
 		res.Tables = CountTables(c, target)
@@ -318,14 +392,14 @@ type VerifyResult struct {
 func Verify(file string) VerifyResult {
 	fi, err := os.Stat(file)
 	if err != nil {
-		return VerifyResult{Err: "archivo no encontrado"}
+		return VerifyResult{Err: "file not found"}
 	}
 	if fi.Size() == 0 {
-		return VerifyResult{Err: "dump vacío (0 bytes): la exportación falló"}
+		return VerifyResult{Err: "empty dump (0 bytes): the export failed"}
 	}
 	out, se, e := run("pg_restore", nil, "--list", file)
 	if e != nil {
-		return VerifyResult{SizeBytes: fi.Size(), Err: "dump corrupto o formato inválido: " + firstLine(se)}
+		return VerifyResult{SizeBytes: fi.Size(), Err: "corrupt dump or invalid format: " + firstLine(se)}
 	}
 	objs := 0
 	for _, line := range strings.Split(out, "\n") {
@@ -353,15 +427,15 @@ func classifyConnError(stderr string, err error) error {
 	low := strings.ToLower(stderr)
 	switch {
 	case strings.Contains(low, "connection refused"):
-		return fmt.Errorf("conexión rechazada — ¿el túnel está caído? (pulsa t)")
+		return errors.New("connection refused — is the tunnel down? (press t)")
 	case strings.Contains(low, "password authentication"):
-		return fmt.Errorf("contraseña incorrecta")
+		return errors.New("incorrect password")
 	case strings.Contains(low, "no password"), strings.Contains(low, "fe_sendauth"):
-		return fmt.Errorf("falta contraseña (config o ~/.pgpass)")
+		return errors.New("missing password (config or ~/.pgpass)")
 	case strings.Contains(low, "not permitted to log in"):
-		return fmt.Errorf("el rol no puede iniciar sesión (NOLOGIN)")
+		return errors.New("role is not allowed to log in (NOLOGIN)")
 	case strings.Contains(low, "does not exist"):
-		return fmt.Errorf("el usuario o la base no existe")
+		return errors.New("user or database does not exist")
 	}
 	return errors.New(orErr(stderr, err))
 }
@@ -372,26 +446,26 @@ func classifyDumpError(stderr, user string, err error) error {
 	case strings.Contains(low, "permission denied for"):
 		role := user
 		if role == "" {
-			role = "tu rol"
+			role = "your role"
 		}
-		return fmt.Errorf("el rol «%s» no puede leer %s.\n\n"+
-			"pg_dump necesita leer TODA la base. En el servidor, como admin:\n"+
+		return fmt.Errorf("role \"%s\" cannot read %s.\n\n"+
+			"pg_dump needs to read the ENTIRE database. On the server, as admin:\n"+
 			"  GRANT pg_read_all_data TO %s;   — PostgreSQL 14+\n"+
-			"o usa un rol superusuario para el backup", role, deniedObject(stderr), role)
+			"or use a superuser role for the backup", role, deniedObject(stderr), role)
 	case strings.Contains(low, "could not connect"), strings.Contains(low, "connection refused"):
-		return fmt.Errorf("se perdió la conexión (¿túnel caído?)")
+		return errors.New("connection lost (is the tunnel down?)")
 	case strings.Contains(low, "no password"), strings.Contains(low, "password authentication"):
-		return fmt.Errorf("problema de autenticación")
+		return errors.New("authentication problem")
 	case strings.Contains(low, "permission denied"):
-		return fmt.Errorf("sin permisos para escribir el archivo de backup")
+		return errors.New("permission denied writing the backup file")
 	case strings.Contains(low, "no space left"):
-		return fmt.Errorf("sin espacio en disco")
+		return errors.New("out of disk space")
 	}
 	return errors.New(orErr(stderr, err))
 }
 
 // deniedObject extracts the object named in a "permission denied for <kind> <name>"
-// line and phrases it in Spanish (e.g. "la tabla «auth_group»").
+// line and phrases it in English (e.g. `table "auth_group"`).
 func deniedObject(stderr string) string {
 	for _, line := range strings.Split(stderr, "\n") {
 		i := strings.Index(line, "permission denied for ")
@@ -406,33 +480,33 @@ func deniedObject(stderr string) string {
 		name := strings.Trim(parts[1], `"`)
 		switch parts[0] {
 		case "table":
-			return "la tabla «" + name + "»"
+			return `table "` + name + `"`
 		case "schema":
-			return "el schema «" + name + "»"
+			return `schema "` + name + `"`
 		case "sequence":
-			return "la secuencia «" + name + "»"
+			return `sequence "` + name + `"`
 		case "view":
-			return "la vista «" + name + "»"
+			return `view "` + name + `"`
 		default:
-			return "«" + name + "»"
+			return `"` + name + `"`
 		}
 	}
-	return "algunos objetos de la base"
+	return "some database objects"
 }
 
 func classifyRestoreError(stderr string, err error) error {
 	low := strings.ToLower(stderr)
 	switch {
 	case strings.Contains(low, "could not connect"), strings.Contains(low, "connection refused"):
-		return fmt.Errorf("se perdió la conexión local")
+		return errors.New("local connection lost")
 	case strings.Contains(low, "already exists"):
-		return fmt.Errorf("objetos duplicados — usa 'crear base nueva'")
+		return errors.New("duplicate objects — use 'create new database'")
 	case strings.Contains(low, "encoding"):
-		return fmt.Errorf("encoding incompatible (UTF8 vs LATIN1)")
+		return errors.New("incompatible encoding (UTF8 vs LATIN1)")
 	case strings.Contains(low, "invalid"):
-		return fmt.Errorf("dump dañado — genera uno nuevo")
+		return errors.New("corrupt dump — generate a new one")
 	case strings.Contains(low, "no space left"):
-		return fmt.Errorf("sin espacio en disco")
+		return errors.New("out of disk space")
 	}
 	return errors.New(orErr(stderr, err))
 }

@@ -1,10 +1,9 @@
-# Configuración real con credenciales (nunca subir)
-.pgflow.conf
-*.conf
-!pgflow.conf.example
+# Real config with credentials (never commit)
+.pgflower.json
+!pgflower.json.example
 
-# Backups y logs
-pgflow-backups/
+# Backups and logs
+pgflower-backups/
 *.dump
 *.sql
 *.backup
@@ -12,11 +11,11 @@ logs/
 *.log
 *.err
 
-# Binario compilado y artefactos de build
-/pgflow
-/pgflow.exe
+# Compiled binary and build artifacts
+/pgflower
+/pgflower.exe
 *.exe
 /dist/
 
-# Sistema
+# System
 .DS_Store

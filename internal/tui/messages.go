@@ -3,15 +3,15 @@ package tui
 import (
 	"time"
 
-	"github.com/ander0code/pgflow/internal/backups"
-	"github.com/ander0code/pgflow/internal/pg"
+	"github.com/stauhardt/pgflower/internal/backups"
+	"github.com/stauhardt/pgflower/internal/config"
+	"github.com/stauhardt/pgflower/internal/pg"
 )
 
 // timers
 type (
 	tickMsg        time.Time
 	spinnerTickMsg time.Time
-	splashTickMsg  time.Time
 	statusClearMsg struct{}
 )
 
@@ -21,31 +21,67 @@ type scanDoneMsg struct {
 	err     error
 }
 
-// statusDoneMsg carries the connection / tunnel health check.
-type statusDoneMsg struct {
-	localOK  bool
-	tunnelOK bool
-	prodOK   bool
+// serverStatus is the health of one configured server.
+type serverStatus struct {
+	idx      int
+	ok       bool
+	version  string
+	err      string
+	tunnelUp bool
 }
 
-// prodDBsMsg / localDBsMsg carry a database list for a wizard step.
-type prodDBsMsg struct {
+// serversStatusMsg carries the health probe of all configured servers.
+type serversStatusMsg struct {
+	results []serverStatus
+}
+
+// dbsLoadedMsg carries a database list for a server (tree expansion or
+// wizard step).
+type dbsLoadedMsg struct {
+	idx int
 	dbs []string
 	err error
 }
 
-type localDBsMsg struct {
-	dbs []string
+// dbInfo is the cached detail information about one database.
+type dbInfo struct {
+	size   string
+	tables int
+	err    string
+}
+
+// dbInfoMsg carries the detail information for one database.
+type dbInfoMsg struct {
+	serverIdx int
+	db        string
+	info      dbInfo
+}
+
+// tunnelEnsuredMsg reports the result of opening an SSH tunnel.
+type tunnelEnsuredMsg struct {
+	idx int
 	err error
 }
 
-// logEvent is one item streamed from a running pg_dump / pg_restore: either a
-// progress line, or the terminal result (done=true).
+// connTestMsg reports the result of a connection test. purpose is one of
+// "probe" (key t), "add" (add-server flow) or "wizard" (URI entry inside
+// the wizard); server carries the candidate for the latter two.
+type connTestMsg struct {
+	purpose string
+	label   string
+	version string
+	err     error
+	server  config.Server
+}
+
+// logEvent is one item streamed from a running pg_dump / pg_restore: either
+// a progress line, or the terminal result (done=true).
 type logEvent struct {
 	line       string
 	done       bool
 	kind       string // "dump" | "restore"
 	target     string
+	seqDB      string // database whose {seq} counter should advance (dump)
 	dumpRes    pg.DumpResult
 	restoreRes pg.RestoreResult
 	err        error
@@ -67,16 +103,4 @@ type verifyDoneMsg struct {
 type deleteDoneMsg struct {
 	name string
 	err  error
-}
-
-type tunnelDoneMsg struct {
-	up       bool
-	external bool // true if the port was already up but pgflow didn't open it
-	err      error
-}
-
-type connTestMsg struct {
-	label   string
-	version string
-	err     error
 }

@@ -1,4 +1,4 @@
-BINARY      := pgflow
+BINARY      := pgflower
 VERSION     := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS     := -ldflags="-s -w -X main.version=$(VERSION)"
 INSTALL_DIR ?= $(HOME)/.local/bin
@@ -22,7 +22,7 @@ all: test build
 
 ## help: show this help
 help:
-	@echo "pgflow — make targets:"
+	@echo "pgflower — make targets:"
 	@echo "  all          test + build"
 	@echo "  build        build the binary for the current platform"
 	@echo "  run          build and launch the TUI"
@@ -90,5 +90,5 @@ build-all: clean
 ## release: build all targets + generate checksums.txt in dist/
 release: build-all
 	@echo ""
-	@echo "Listo. Sube con:"
+	@echo "Done. Upload with:"
 	@echo "  gh release create vX.Y.Z dist/* --title vX.Y.Z --generate-notes"

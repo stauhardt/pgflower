@@ -1,0 +1,35 @@
+{
+  "servers": [
+    {
+      "name": "local",
+      "host": "localhost",
+      "port": "5432",
+      "user": "postgres",
+      "password": ""
+    },
+    {
+      "name": "remote-direct",
+      "uri": "postgres://user:password@db.example.com:5432/mydb"
+    },
+    {
+      "name": "remote-via-tunnel",
+      "ssh_alias": "my-server-db",
+      "host": "localhost",
+      "port": "5433",
+      "user": "postgres",
+      "password": ""
+    }
+  ],
+  "backup_dir": "~/pgflower-backups",
+  "theme": {
+    "primary": "#7D56F4",
+    "accent": "#04B575",
+    "warning": "#F9E2AF",
+    "error": "#F38BA8",
+    "subtle": "#6C7086",
+    "text": "#CDD6F4",
+    "panel": "#181825",
+    "border": "#313244",
+    "cyan": "#89DCEB"
+  }
+}

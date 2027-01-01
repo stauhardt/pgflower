@@ -91,7 +91,7 @@ func TestRecommend(t *testing.T) {
 
 // TestPrefixRoundtrip verifies the on-disk roundtrip: set, load, set again.
 func TestPrefixRoundtrip(t *testing.T) {
-	// Redirect HOME so we don't touch the real ~/.pgflow.json.
+	// Redirect HOME so we don't touch the real ~/.pgflower-naming.json.
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir()) // for Windows
 
@@ -154,7 +154,7 @@ func TestLoad_CorruptJSON_RecoversDefaults(t *testing.T) {
 	t.Setenv("USERPROFILE", dir)
 
 	// Write a deliberately corrupt JSON.
-	bad := filepath.Join(dir, ".pgflow.json")
+	bad := filepath.Join(dir, ".pgflower-naming.json")
 	if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}

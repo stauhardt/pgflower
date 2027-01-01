@@ -1,236 +1,284 @@
 package tui
 
 import (
-	"fmt"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/bubbles/textinput"
 
-	"github.com/ander0code/pgflow/internal/backups"
+	"github.com/stauhardt/pgflower/internal/backups"
+	"github.com/stauhardt/pgflower/internal/config"
 )
 
-// newSized returns a ready-to-render model: sized, past the splash.
-func newSized() *Model {
-	m := New()
-	m.Update(tea.WindowSizeMsg{Width: 110, Height: 32})
-	m.splashUntil = time.Now().Add(-time.Second)
+// newTestModel builds a Model with generic fixture data (no real servers,
+// no real user config) so View() can be exercised without a TTY.
+func newTestModel(t *testing.T) *Model {
+	t.Helper()
+	applyTheme(config.DefaultTheme())
+	cfg := config.Default()
+	cfg.Servers = []config.Server{
+		{Name: "local", Host: "localhost", Port: "5432", User: "postgres"},
+		{Name: "prod", URI: "postgres://user:pass@db.example.com:5432/appdb"},
+		{Name: "tunneled", Host: "localhost", Port: "5433", User: "postgres", SSHAlias: "my-server-db"},
+	}
+	cfg.BackupDir = t.TempDir()
+	ti := textinput.New()
+	m := &Model{
+		cfg:    cfg,
+		width:  110,
+		height: 32,
+		expanded: map[string]bool{
+			"root:servers": true,
+			"root:backups": true,
+			"server:0":     true,
+			"folder:shop":  true,
+		},
+		serverDBs:  map[int][]string{0: {"shopdb", "blog"}},
+		serverErr:  map[int]string{},
+		serverOK:   map[int]bool{0: true},
+		serverVer:  map[int]string{0: "16.2"},
+		serverScan: map[int]bool{0: true},
+		loadingDBs: map[int]bool{},
+		tunnelUp:   map[int]bool{},
+		dbInfoCache: map[string]dbInfo{
+			"0:shopdb": {size: "42 MB", tables: 7},
+		},
+		folders: []backups.Folder{
+			{
+				Name: "shop",
+				Path: cfg.BackupDir + "/shop",
+				Dumps: []backups.Dump{
+					{Name: "shopdb_20260101_120000.dump", Path: cfg.BackupDir + "/shop/shopdb_20260101_120000.dump", SizeBytes: 1700000, Valid: true, Objects: 1004, ModTime: time.Now()},
+					{Name: "shopdb_20260101_080000.dump", Path: cfg.BackupDir + "/shop/shopdb_20260101_080000.dump", SizeBytes: 0, Valid: false, ModTime: time.Now()},
+				},
+			},
+		},
+		input: ti,
+	}
+	m.rebuildTree()
 	return m
 }
 
-func sampleFolders() []backups.Folder {
-	now := time.Now()
-	return []backups.Folder{
-		{Name: "tienda-web", Path: "/b/tienda-web", Dumps: []backups.Dump{
-			{Name: "shop_20260620_143200.dump", Path: "/b/tienda-web/shop_20260620_143200.dump", SizeBytes: 19293000, ModTime: now, Valid: true, Objects: 142},
-			{Name: "broken.dump", Path: "/b/tienda-web/broken.dump", SizeBytes: 0, ModTime: now, Valid: false},
-		}},
-		{Name: "blog", Path: "/b/blog"},
-	}
-}
-
-// manyDumpFolder simula una carpeta con muchos dumps de nombre largo (el caso
-// que se veía mal: wrap + overflow). Nombres genéricos, no de clientes reales.
-func manyDumpFolder() []backups.Folder {
-	now := time.Now()
-	var dumps []backups.Dump
-	for i := 0; i < 20; i++ {
-		dumps = append(dumps, backups.Dump{
-			Name:      fmt.Sprintf("shop_PRODUCCION-2026_06_%02d_12_06_15-tienda.dump", i+1),
-			Path:      fmt.Sprintf("/b/tienda-web/d%02d.dump", i),
-			SizeBytes: int64(1_700_000 - i*60_000),
-			ModTime:   now.Add(-time.Duration(i) * time.Hour),
-			Valid:     i != 4,
-		})
-	}
-	return []backups.Folder{{Name: "tienda-web", Path: "/b/tienda-web", Dumps: dumps}}
-}
-
-func key(s string) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)} }
-
-func mustRender(t *testing.T, m *Model, label string) {
-	t.Helper()
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("View panicked in %q: %v", label, r)
-		}
-	}()
-	if out := m.View(); out == "" {
-		t.Fatalf("empty View in %q", label)
-	}
-}
-
-// TestViewAcrossStates drives the model through every screen and renders each
-// one, asserting View never panics or returns empty. Catches the nil-deref /
-// slice-bounds bugs the compiler can't.
+// TestViewAcrossStates renders every screen, wizard step and modal and
+// verifies View() neither panics nor returns empty output.
 func TestViewAcrossStates(t *testing.T) {
-	m := newSized()
-	m.folders = sampleFolders()
-	m.rebuildVisible()
-	m.statusKnown, m.localOK, m.tunnelOK = true, true, true
-	mustRender(t, m, "dashboard (folder selected)")
+	m := newTestModel(t)
 
-	m.Update(key("j")) // onto a dump
-	mustRender(t, m, "dashboard (dump selected)")
-
-	// backup wizard
-	m.Update(prodDBsMsg{dbs: []string{"db1", "db2"}})
-	mustRender(t, m, "backup-step1")
-	m.backupSelect()
-	mustRender(t, m, "backup-step2")
-	m.bkFolder = "/b/tienda-web"
-	m.proposeDumpName()
-	m.step = 3
-	mustRender(t, m, "backup-confirm")
-	m.startInput(inpDumpName, "nombre", m.bkFile)
-	mustRender(t, m, "backup-edit-name")
-	m.startInput(inpTemplate, "plantilla", "{db}_{datetime}")
-	mustRender(t, m, "backup-edit-template")
-	m.startInput(inpFolderPrefix, "prefijo", "TIENDA")
-	mustRender(t, m, "backup-edit-prefix")
-
-	// inpNewFolder (step 2 picker has "+ Crear carpeta nueva")
-	m.step = 2
-	m.startInput(inpNewFolder, "carpeta", "mi-proyecto")
-	mustRender(t, m, "backup-edit-newfolder")
-
-	// restore wizard
-	r := newSized()
-	r.folders = sampleFolders()
-	r.rebuildVisible()
-	r.startRestore()
-	mustRender(t, r, "restore-step1")
-	r.restoreSelect() // folder → dump
-	mustRender(t, r, "restore-step2")
-	r.restoreSelect() // dump → target
-	mustRender(t, r, "restore-step3")
-	r.rsMode, r.rsTarget = "REPLACE", "shop_local"
-	r.rsDump, r.step = "/b/tienda-web/shop_20260620_143200.dump", 4
-	mustRender(t, r, "restore-confirm-replace")
-
-	// new-db name input
-	r2 := newSized()
-	r2.folders, r2.scr, r2.step = sampleFolders(), screenRestore, 3
-	r2.startInput(inpNewDBName, "nombre", "shop_local")
-	mustRender(t, r2, "restore-input")
-
-	// config + modals + running + live logs
-	c := newSized()
-	c.openConfig()
-	mustRender(t, c, "config")
-	c.startInput(inpConfigField, "host", c.cfg.Local.Host)
-	mustRender(t, c, "config-edit-field")
-	c.running, c.runLabel = true, "trabajando…"
-	mustRender(t, c, "running (spinner)")
-	c.streaming, c.runStart = true, time.Now()
-	c.logLines = []string{"pg_dump: dumping contents of table users", "pg_dump: dumping contents of table orders"}
-	mustRender(t, c, "run-screen (live logs)")
-	c.streaming, c.running = false, false
-	c.modal, c.errTitle, c.errText = modalError, "Error", "algo falló"
-	mustRender(t, c, "modal-error")
-	c.modal, c.delName = modalConfirmDelete, "x.dump"
-	mustRender(t, c, "modal-delete")
-	c.modal = modalHelp
-	mustRender(t, c, "modal-help")
-
-	// empty dashboard (overview state) + splash
-	e := newSized()
-	e.statusKnown, e.localOK = true, true
-	mustRender(t, e, "empty-dashboard (overview)")
-	e.splashUntil = time.Now().Add(time.Second)
-	mustRender(t, e, "splash")
-}
-
-var ansi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
-
-func strip(s string) string { return ansi.ReplaceAllString(s, "") }
-
-// TestSnapshot renders key screens with ANSI stripped and logs them. Run with
-// `go test ./internal/tui/ -run TestSnapshot -v` to eyeball the real layout.
-func TestSnapshot(t *testing.T) {
-	snap := func(label string, m *Model) {
-		t.Logf("\n──────── %s ────────\n%s\n", label, strip(m.View()))
+	states := map[string]func(){
+		"tree": func() {},
+		"tree-cursor-server": func() {
+			m.cursor = 1
+		},
+		"tree-cursor-database": func() {
+			m.cursor = 2
+		},
+		"tree-cursor-dump": func() {
+			for i, n := range m.nodes {
+				if n.kind == nkDump {
+					m.cursor = i
+					return
+				}
+			}
+		},
+		"tree-status": func() {
+			m.cursor = 0
+			m.setStatus("✓ backup finished in 3s — shopdb_20260101_120000.dump", false)
+		},
+		"tree-status-error": func() {
+			m.setStatus("✗ connection refused", true)
+		},
+		"wizard-server": func() {
+			m.status = ""
+			m.wiz = wizard{active: true, step: wsServer, serverIdx: -1}
+			m.wiz.pick = m.serverPicker()
+		},
+		"wizard-database": func() {
+			m.wiz.step = wsDatabase
+			m.wiz.op = wizOpBackup
+			m.wiz.dbs = []string{"shopdb", "blog"}
+			m.wiz.pick = m.dbPicker()
+		},
+		"wizard-operation": func() {
+			m.wiz.step = wsOperation
+			m.wiz.pick = operationPicker()
+		},
+		"wizard-options-backup": func() {
+			m.wiz.step = wsOptions
+			m.wiz.op = wizOpBackup
+			m.wiz.db = "shopdb"
+			m.wiz.server = m.cfg.Servers[0]
+			m.initBackup()
+		},
+		"wizard-options-restore": func() {
+			m.wiz.op = wizOpRestore
+			m.wiz.rsDump = m.cfg.BackupDir + "/shop/shopdb_20260101_120000.dump"
+			m.wiz.dbs = []string{"shopdb", "blog"}
+			m.initRestore()
+		},
+		"wizard-options-restore-replace": func() {
+			m.wiz.rsModeIdx = 1
+		},
+		"wizard-confirm-backup": func() {
+			m.wiz.op = wizOpBackup
+			m.initBackup()
+			m.wiz.step = wsConfirm
+		},
+		"wizard-confirm-restore-replace": func() {
+			m.wiz.op = wizOpRestore
+			m.wiz.rsModeIdx = 1
+			m.wiz.step = wsConfirm
+		},
+		"browser-file": func() {
+			m.wiz.active = false
+			m.browser = newFileBrowser("Select the dump file to restore", m.cfg.BackupDir, browseFile, ".dump")
+			m.browserPurpose = bpRsDump
+		},
+		"browser-dir": func() {
+			m.browser = newFileBrowser("Select output directory", m.cfg.BackupDir, browseDir, "")
+			m.browserPurpose = bpBkDir
+		},
+		"run-streaming": func() {
+			m.browser = nil
+			m.running = true
+			m.streaming = true
+			m.runLabel = "Backup · shopdb"
+			m.runStart = time.Now()
+			m.logLines = []string{"▶ pg_dump shopdb → out.dump", "dumping table public.orders", "done"}
+		},
+		"run-plain": func() {
+			m.streaming = false
+			m.runLabel = "loading databases…"
+			m.logLines = nil
+		},
+		"modal-help": func() {
+			m.running = false
+			m.modal = modalHelp
+		},
+		"modal-error": func() {
+			m.modal = modalError
+			m.errTitle = "Backup failed"
+			m.errText = "the role \"produser\" cannot read the table \"auth_group\".\n\nGRANT pg_read_all_data TO produser; — PostgreSQL 14+"
+		},
+		"modal-confirm-delete": func() {
+			m.modal = modalConfirmDelete
+			m.delName = "shopdb_20260101_120000.dump"
+			m.delPath = m.cfg.BackupDir + "/shop/shopdb_20260101_120000.dump"
+		},
+		"small-terminal": func() {
+			m.modal = modalNone
+			m.width = 60
+			m.height = 20
+		},
+		"tiny-terminal": func() {
+			m.width = 30
+			m.height = 10
+		},
 	}
 
-	m := newSized()
-	m.folders = sampleFolders()
-	m.rebuildVisible()
-	m.statusKnown, m.localOK, m.tunnelOK, m.prodOK = true, true, true, true
-	m.lastScan = time.Now()
-	snap("DASHBOARD · folder selected", m)
-
-	m.Update(key("j"))
-	snap("DASHBOARD · dump selected", m)
-
-	e := newSized()
-	e.statusKnown, e.localOK = true, true
-	e.lastScan = time.Now()
-	snap("DASHBOARD · empty (overview)", e)
-
-	b := newSized()
-	b.scr, b.step = screenBackup, 3
-	b.bkDB = "shopdb"
-	b.bkFolder = "/srv/backups/tienda-web"
-	b.bkPrefix = "TIENDA_PROD"
-	b.bkTemplate = "{prefix}-{db}-{datetime}-{seq}"
-	b.bkFile = "TIENDA_PROD-shopdb-20260622_104207-001.dump"
-	b.cfg.Prod.User, b.cfg.Prod.Host, b.cfg.Prod.Port, b.cfg.ProdSSH = "produser", "localhost", "5433", "mi-servidor"
-	snap("BACKUP · confirm", b)
-
-	te := newSized()
-	te.scr, te.step = screenBackup, 3
-	te.bkDB = "shopdb"
-	te.bkFolder = "/srv/backups/tienda-web"
-	te.bkTemplate = "{prefix}-{db}-{datetime}-{seq}"
-	te.startInput(inpTemplate, "plantilla", te.bkTemplate)
-	snap("BACKUP · editor de plantilla", te)
-
-	r := newSized()
-	r.folders = sampleFolders()
-	r.rebuildVisible()
-	r.scr, r.step = screenRestore, 4
-	r.rsMode, r.rsTarget = "REPLACE", "shop_local"
-	r.rsDump = "/b/tienda-web/shop_20260620_143200.dump"
-	snap("RESTORE · confirm (replace)", r)
-
-	cfg := newSized()
-	cfg.openConfig()
-	cfg.statusKnown, cfg.localOK, cfg.tunnelOK, cfg.prodOK = true, true, true, true
-	snap("CONFIG · conexiones", cfg)
-
-	er := newSized()
-	er.modal = modalError
-	er.errTitle = "El backup falló"
-	er.errText = "el rol «produser» no puede leer la tabla «auth_group».\n\n" +
-		"pg_dump necesita leer TODA la base. En el servidor, como admin:\n" +
-		"  GRANT pg_read_all_data TO produser;   — PostgreSQL 14+\n" +
-		"o usa un rol superusuario para el backup"
-	snap("ERROR · permisos (accionable)", er)
-
-	hp := newSized()
-	hp.modal = modalHelp
-	snap("HELP · ? ayuda", hp)
-
-	pk := newSized()
-	pk.folders = manyDumpFolder()
-	pk.scr, pk.step = screenRestore, 2
-	pk.pick = pk.dumpPicker("/b/tienda-web")
-	pk.pick.cursor = 8
-	snap("PICKER · 20 dumps (scroll, full-width, sin wrap)", pk)
-}
-
-func TestSuggestLocalName(t *testing.T) {
-	if got := suggestLocalName("/b/tienda-web/shop_20260620_143200.dump"); got != "shop_local" {
-		t.Fatalf("suggestLocalName = %q, want shop_local", got)
-	}
-}
-
-func TestHumanSize(t *testing.T) {
-	cases := map[int64]string{0: "0B", 512: "512B", 1024: "1.0KB", 1048576: "1.0MB"}
-	for in, want := range cases {
-		if got := humanSize(in); got != want {
-			t.Errorf("humanSize(%d) = %q, want %q", in, got, want)
+	for name, setup := range states {
+		setup()
+		out := m.View()
+		if strings.TrimSpace(out) == "" {
+			t.Fatalf("state %q: View() returned empty output", name)
 		}
+	}
+}
+
+var ansiPattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// TestSnapshot prints a few renders with ANSI stripped, for visual
+// inspection with go test -run TestSnapshot -v.
+func TestSnapshot(t *testing.T) {
+	m := newTestModel(t)
+	views := map[string]string{
+		"tree": m.View(),
+		"wizard-options": func() string {
+			m.wiz = wizard{active: true, step: wsOptions, op: wizOpBackup, db: "shopdb", server: m.cfg.Servers[0], serverIdx: 0}
+			m.initBackup()
+			return m.View()
+		}(),
+		"help": func() string {
+			m.wiz.active = false
+			m.modal = modalHelp
+			return m.View()
+		}(),
+	}
+	for name, v := range views {
+		t.Logf("── %s ──\n%s", name, ansiPattern.ReplaceAllString(v, ""))
+	}
+}
+
+// TestParseServerInput checks the add-server input parsing.
+func TestParseServerInput(t *testing.T) {
+	srv, err := parseServerInput("postgres://alice:pw@db.example.com:5433/mydb")
+	if err != nil {
+		t.Fatalf("URI input failed: %v", err)
+	}
+	if srv.URI == "" || srv.Name != "db.example.com" {
+		t.Fatalf("unexpected server: %+v", srv)
+	}
+
+	srv, err = parseServerInput("db.example.com:5433")
+	if err != nil {
+		t.Fatalf("host:port input failed: %v", err)
+	}
+	if srv.Host != "db.example.com" || srv.Port != "5433" {
+		t.Fatalf("unexpected host/port: %+v", srv)
+	}
+
+	if _, err := parseServerInput(""); err == nil {
+		t.Fatal("empty input should fail")
+	}
+	if _, err := parseServerInput("bad host!"); err == nil {
+		t.Fatal("invalid host should fail")
+	}
+}
+
+// TestOptionsCycleAndToggle exercises the options form state changes.
+func TestOptionsCycleAndToggle(t *testing.T) {
+	m := newTestModel(t)
+	m.wiz = wizard{active: true, step: wsOptions, op: wizOpBackup, db: "shopdb", server: m.cfg.Servers[0]}
+	m.initBackup()
+
+	// Compression cycles through default (-1) and 0..9.
+	f := &optField{key: "bkCompression", kind: optEnum}
+	if got := m.optDisplayValue(f); got != "default" {
+		t.Fatalf("expected default compression, got %q", got)
+	}
+	m.optCycle(f, 1)
+	if m.wiz.bkOpts.Compression != 0 {
+		t.Fatalf("expected compression 0 after one cycle, got %d", m.wiz.bkOpts.Compression)
+	}
+	m.optCycle(f, -1)
+	if m.wiz.bkOpts.Compression != -1 {
+		t.Fatalf("expected wrap back to default, got %d", m.wiz.bkOpts.Compression)
+	}
+
+	// Boolean toggle.
+	m.optToggle("bkSchemaOnly")
+	if !m.wiz.bkOpts.SchemaOnly {
+		t.Fatal("schema-only should be toggled on")
+	}
+
+	// Restore defaults.
+	m.wiz.op = wizOpRestore
+	m.wiz.rsDump = "x.dump"
+	m.wiz.dbs = []string{"shopdb"}
+	m.initRestore()
+	if !m.wiz.rsOpts.SingleTransaction || !m.wiz.rsOpts.NoOwner || !m.wiz.rsOpts.NoPrivileges {
+		t.Fatalf("restore defaults wrong: %+v", m.wiz.rsOpts)
+	}
+	if m.wiz.restoreMode() != "existing" {
+		t.Fatalf("expected existing mode, got %q", m.wiz.restoreMode())
+	}
+	m.wiz.rsModeIdx = 1
+	if m.wiz.restoreMode() != "replace" {
+		t.Fatalf("expected replace mode, got %q", m.wiz.restoreMode())
+	}
+	m.wiz.db = "newdb"
+	if m.wiz.restoreMode() != "create" {
+		t.Fatalf("expected create mode for unknown db, got %q", m.wiz.restoreMode())
 	}
 }

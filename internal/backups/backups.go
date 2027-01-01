@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ander0code/pgflow/internal/pg"
+	"github.com/stauhardt/pgflower/internal/pg"
 )
 
 // Dump is a single .dump file with its metadata.
@@ -33,7 +33,7 @@ type Folder struct {
 // newest first. A missing directory yields no folders and no error.
 //
 // Symlinks at the top level of backupDir are intentionally ignored: a stray
-// or malicious symlink (e.g. etc -> /etc) would otherwise make pgflow list
+// or malicious symlink (e.g. etc -> /etc) would otherwise make pgflower list
 // the contents of an arbitrary directory and offer the user destructive
 // actions over it.
 func Scan(backupDir string) ([]Folder, error) {

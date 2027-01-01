@@ -20,3 +20,4 @@ LICENSE      text eol=lf
 # Generated binaries must never be touched by line-ending conversion.
 *.exe binary
 *.dump  binary
+*.example   text eol=lf

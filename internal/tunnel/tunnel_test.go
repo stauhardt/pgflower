@@ -5,8 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"testing"
-
-	"github.com/ander0code/pgflow/internal/config"
 )
 
 // TestHelperProcess is not a real test. When the test binary is re-exec'd with
@@ -62,7 +60,7 @@ func freePort(t *testing.T) string {
 }
 
 // useFakeSSH swaps newSSHCommand for one that execs the test binary as a
-// fake ssh. The fake binary listens on cfg.Prod.Port.
+// fake ssh. The fake binary listens on the given port.
 func useFakeSSH(t *testing.T, port string) func() {
 	t.Helper()
 	orig := newSSHCommand
@@ -79,7 +77,7 @@ func useFakeSSH(t *testing.T, port string) func() {
 
 func TestClose_NothingTracked(t *testing.T) {
 	resetState()
-	if err := Close("anything"); err != nil {
+	if err := Close(); err != nil {
 		t.Fatalf("Close with nothing tracked: %v", err)
 	}
 	if IsOpen() {
@@ -96,11 +94,7 @@ func TestIsOpen_InitiallyFalse(t *testing.T) {
 
 func TestEnsure_NoAlias(t *testing.T) {
 	resetState()
-	c := &config.Config{
-		ProdSSH: "",
-		Prod:    config.Conn{Host: "127.0.0.1", Port: freePort(t)},
-	}
-	if _, err := Ensure(c); err == nil {
+	if _, err := Ensure("127.0.0.1", freePort(t), ""); err == nil {
 		t.Fatal("expected error when SSH alias is empty")
 	}
 }
@@ -114,11 +108,7 @@ func TestEnsure_AlreadyUp_NoTracking(t *testing.T) {
 	defer ln.Close()
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 
-	c := &config.Config{
-		ProdSSH: "ignored",
-		Prod:    config.Conn{Host: "127.0.0.1", Port: port},
-	}
-	opened, err := Ensure(c)
+	opened, err := Ensure("127.0.0.1", port, "ignored")
 	if err != nil {
 		t.Fatalf("Ensure with port already up: %v", err)
 	}
@@ -135,12 +125,7 @@ func TestEnsureAndClose_FullLifecycle(t *testing.T) {
 	port := freePort(t)
 	defer useFakeSSH(t, port)()
 
-	c := &config.Config{
-		ProdSSH: "fake-alias",
-		Prod:    config.Conn{Host: "127.0.0.1", Port: port},
-	}
-
-	opened, err := Ensure(c)
+	opened, err := Ensure("127.0.0.1", port, "fake-alias")
 	if err != nil {
 		t.Fatalf("Ensure: %v", err)
 	}
@@ -150,11 +135,11 @@ func TestEnsureAndClose_FullLifecycle(t *testing.T) {
 	if !IsOpen() {
 		t.Fatal("IsOpen should be true after Ensure")
 	}
-	if !IsUp(c.Prod.Host, c.Prod.Port) {
+	if !IsUp("127.0.0.1", port) {
 		t.Fatal("port should be listening after Ensure")
 	}
 
-	if err := Close(c.ProdSSH); err != nil {
+	if err := Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	if IsOpen() {
@@ -162,7 +147,7 @@ func TestEnsureAndClose_FullLifecycle(t *testing.T) {
 	}
 	// Give the OS a moment to actually free the port.
 	for i := 0; i < 20; i++ {
-		if !IsUp(c.Prod.Host, c.Prod.Port) {
+		if !IsUp("127.0.0.1", port) {
 			return
 		}
 		// busy-wait briefly
@@ -179,8 +164,9 @@ func TestEnsureAndClose_FullLifecycle(t *testing.T) {
 func TestEnsure_FailedDial_ReapsOrphan(t *testing.T) {
 	resetState()
 	// Make the fake ssh listen on a different port than the one Ensure polls,
-	// so IsUp(c.Prod.Port) never returns true and Ensure times out. We then
-	// verify the orphan (the ssh subprocess) is reaped before Ensure returns.
+	// so IsUp never returns true for the polled port and Ensure times out. We
+	// then verify the orphan (the ssh subprocess) is reaped before Ensure
+	// returns.
 	fakePort := freePort(t)
 	defer useFakeSSH(t, fakePort)()
 
@@ -191,11 +177,7 @@ func TestEnsure_FailedDial_ReapsOrphan(t *testing.T) {
 		targetPort = freePort(t)
 	}
 
-	c := &config.Config{
-		ProdSSH: "fake-alias",
-		Prod:    config.Conn{Host: "127.0.0.1", Port: targetPort},
-	}
-	if _, err := Ensure(c); err == nil {
+	if _, err := Ensure("127.0.0.1", targetPort, "fake-alias"); err == nil {
 		t.Fatal("expected Ensure to fail when ssh can't make the port come up")
 	}
 	if IsOpen() {

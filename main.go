@@ -1,4 +1,4 @@
-// Command pgflow is a terminal UI for backing up and restoring PostgreSQL
+// Command pgflower is a terminal UI for backing up and restoring PostgreSQL
 // databases — a Bubble Tea front-end for the pg_dump / pg_restore workflow.
 package main
 
@@ -9,9 +9,9 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/ander0code/pgflow/internal/backups"
-	"github.com/ander0code/pgflow/internal/config"
-	"github.com/ander0code/pgflow/internal/tui"
+	"github.com/stauhardt/pgflower/internal/backups"
+	"github.com/stauhardt/pgflower/internal/config"
+	"github.com/stauhardt/pgflower/internal/tui"
 )
 
 // version is injected at build time via -ldflags "-X main.version=...".
@@ -23,7 +23,7 @@ func main() {
 	for _, a := range os.Args[1:] {
 		switch a {
 		case "--version", "-v":
-			fmt.Printf("pgflow %s\n", version)
+			fmt.Printf("pgflower %s\n", version)
 			return
 		case "--help", "-h":
 			printHelp()
@@ -33,8 +33,8 @@ func main() {
 		case "--json":
 			jsonOut = true
 		default:
-			fmt.Fprintf(os.Stderr, "pgflow: flag desconocida %q\n", a)
-			fmt.Fprintln(os.Stderr, "usa `pgflow --help`")
+			fmt.Fprintf(os.Stderr, "pgflower: unknown flag %q\n", a)
+			fmt.Fprintln(os.Stderr, "usage: pgflower --help")
 			os.Exit(2)
 		}
 	}
@@ -46,7 +46,7 @@ func main() {
 
 	p := tea.NewProgram(tui.New(), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "pgflow: %v\n", err)
+		fmt.Fprintf(os.Stderr, "pgflower: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -85,7 +85,7 @@ func runList(jsonOut bool) {
 		return
 	}
 
-	fmt.Printf("%d backup(s) en %s\n", backups.Total(folders), cfg.BackupDir)
+	fmt.Printf("%d backup(s) in %s\n", backups.Total(folders), cfg.BackupDir)
 	for _, f := range folders {
 		fmt.Printf("\n%s (%d)\n", f.Name, len(f.Dumps))
 		for _, d := range f.Dumps {
@@ -113,25 +113,25 @@ func human(b int64) string {
 }
 
 func printHelp() {
-	fmt.Println(`pgflow — backup & restore de PostgreSQL (TUI)
+	fmt.Println(`pgflower — PostgreSQL backup & restore (TUI)
 
-Uso:
-  pgflow                 abre la interfaz (TUI)
-  pgflow --list          lista los backups (texto)
-  pgflow --list --json   lista los backups (JSON)
-  pgflow --version       versión
-  pgflow --help          esta ayuda
+Usage:
+  pgflower                 open the interface (TUI)
+  pgflower --list          list backups (text)
+  pgflower --list --json   list backups (JSON, for pipes/jq)
+  pgflower --version       version
+  pgflower --help          this help
 
-Dentro de la TUI:
-  ↑/↓ j/k   navegar
-  b         backup de producción
-  r         restaurar a local
-  v         verificar un dump
-  d         borrar un dump
-  t         abrir / cerrar el túnel SSH
-  c         configurar conexiones
-  ^r        refrescar
-  q         salir
+Inside the TUI:
+  ↑/↓ j/k   navigate the tree
+  enter     expand/collapse · choose operation · restore dump
+  ←/→       collapse/expand · jump to parent
+  w         guided wizard (server → database → operation → options)
+  b         backup …          r  restore …
+  v         verify a dump     d  delete a dump
+  t         test connection   o  open/close SSH tunnel
+  a         add a server      ^r refresh
+  ?         help              q  quit
 
-Config: ~/.pgflow.conf`)
+Config: ~/.pgflower.json (servers, backup directory, theme colors)`)
 }

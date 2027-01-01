@@ -2,1084 +2,792 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/ander0code/pgflow/internal/backups"
-	"github.com/ander0code/pgflow/internal/naming"
+	"github.com/stauhardt/pgflower/internal/backups"
+	"github.com/stauhardt/pgflower/internal/config"
 )
 
-type keyHint struct{ key, desc string }
+// ── text helpers ─────────────────────────────────────────────────────────────
 
-var (
-	dashboardKeys = []keyHint{
-		{"b", "backup"}, {"r", "restore"}, {"v", "verify"}, {"d", "delete"},
-		{"t", "túnel"}, {"c", "config"}, {"?", "ayuda"}, {"q", "quit"},
+// truncate shortens s to at most w visible cells, appending an ellipsis.
+func truncate(s string, w int) string {
+	if w <= 0 {
+		return ""
 	}
-	flowKeys   = []keyHint{{"↑/↓", "elegir"}, {"enter", "ok"}, {"←", "atrás"}, {"esc", "cancelar"}}
-	configKeys = []keyHint{{"↑/↓", "campo"}, {"enter", "editar"}, {"l", "probar local"}, {"p", "probar prod"}, {"esc", "volver"}}
-
-	// footer contextual del paso "Confirmar"
-	backupConfirmKeys = []keyHint{
-		{"e", "nombre"}, {"t", "plantilla"}, {"p", "prefijo"},
-		{"enter", "ejecutar"}, {"←", "atrás"}, {"esc", "cancelar"},
+	if lipgloss.Width(s) <= w {
+		return s
 	}
-	restoreConfirmKeys = []keyHint{{"enter", "restaurar"}, {"←", "atrás"}, {"esc", "cancelar"}}
-)
-
-func (m *Model) View() string {
-	if m.width == 0 || m.height == 0 {
-		return "cargando…"
-	}
-	if time.Now().Before(m.splashUntil) {
-		return m.renderSplash()
-	}
-	if m.running {
-		if m.streaming {
-			return m.renderRunScreen()
-		}
-		return m.overlay(m.renderRunning())
-	}
-	if m.modal != modalNone {
-		return m.overlay(m.renderModal())
-	}
-	switch m.scr {
-	case screenBackup, screenRestore:
-		return m.renderFlow()
-	case screenConfig:
-		return m.renderConfig()
-	default:
-		return m.renderDashboard()
-	}
-}
-
-func (m *Model) overlay(content string) string {
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
-}
-
-// modalWidth is the shared width for centered modal-style boxes (pickers,
-// confirm, config, error). It adapts to the terminal but stays readable.
-func (m *Model) modalWidth() int {
-	w := m.width - 8
-	if w > 76 {
-		w = 76
-	}
-	if w < 54 {
-		w = 54
-	}
-	return w
-}
-
-// confirmWidth is a bit wider than modalWidth so the backup summary (template,
-// long file names, origin) breathes and uses the available space.
-func (m *Model) confirmWidth() int {
-	w := m.width - 8
-	if w > 92 {
-		w = 92
-	}
-	if w < 60 {
-		w = 60
-	}
-	return w
-}
-
-// ── splash ───────────────────────────────────────────────────────────────────
-
-func (m *Model) renderSplash() string {
-	logo := []string{
-		"┌─┐┌─┐┌─┐┬  ┌─┐┬ ┬",
-		"├─┘│ ┬├┤ │  │ │││││",
-		"┴  └─┘└  ┴─┘└─┘└┴┘",
-	}
-	block := logoStyle.Render(strings.Join(logo, "\n"))
-	sub := helpStyle.Render("backup & restore de PostgreSQL")
-	hint := okStyle.Render("b backup · r restore · v verify · t túnel · q quit")
-	content := lipgloss.JoinVertical(lipgloss.Center, block, "", sub, "", hint)
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, content)
-}
-
-// ── dashboard ────────────────────────────────────────────────────────────────
-
-func (m *Model) renderDashboard() string {
-	header := m.renderHeader()
-	footer := m.renderFooter(dashboardKeys)
-	sb := m.renderStatusBar()
-	sbH := 0
-	if sb != "" {
-		sbH = lipgloss.Height(sb)
-	}
-
-	avail := m.height - lipgloss.Height(header) - lipgloss.Height(footer) - sbH
-	if avail < 6 {
-		avail = 6
-	}
-
-	leftW := m.width * 58 / 100
-	rightW := m.width - leftW - 2
-	if rightW < 30 {
-		rightW = 30
-		leftW = m.width - rightW - 2
-	}
-	if leftW < 20 {
-		leftW = 20
-	}
-
-	body := lipgloss.JoinHorizontal(lipgloss.Top,
-		m.renderBackupList(leftW, avail),
-		m.renderDetail(rightW, avail))
-
-	parts := []string{header, body}
-	if sb != "" {
-		parts = append(parts, sb)
-	}
-	parts = append(parts, footer)
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
-}
-
-func (m *Model) renderHeader() string {
-	left := headerStyle.Render("🐘 pgflow")
-	mid := "  " + m.connSummary()
-
-	right := "  escaneando…"
-	if !m.lastScan.IsZero() {
-		right = fmt.Sprintf("  %d backup(s) · %s", backups.Total(m.folders), m.lastScan.Format("15:04:05"))
-	}
-	right = dateStyle.Render(right)
-
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(mid) - lipgloss.Width(right)
-	if gap < 0 {
-		gap = 0
-	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, mid, strings.Repeat(" ", gap), right)
-}
-
-func (m *Model) connSummary() string {
-	if !m.statusKnown {
-		return helpStyle.Render("comprobando conexiones…")
-	}
-	local := okStyle.Render("✓")
-	if !m.localOK {
-		local = errStyle.Render("✗")
-	}
-	var prod string
-	switch {
-	case m.prodOK:
-		prod = okStyle.Render("✓")
-	case m.tunnelOK:
-		prod = warnStyle.Render("sin auth")
-	default:
-		prod = errStyle.Render("✗")
-	}
-	tun := errStyle.Render("cerrado")
-	if m.tunnelOK {
-		tun = okStyle.Render("abierto")
-	}
-	return fmt.Sprintf("%s %s  ·  %s %s  ·  %s %s",
-		dateStyle.Render("local"), local,
-		dateStyle.Render("prod"), prod,
-		dateStyle.Render("túnel"), tun)
-}
-
-func (m *Model) renderBackupList(width, height int) string {
-	contentW := width - 4
-	if contentW < 16 {
-		contentW = 16
-	}
-	contentH := height - 2
-	if contentH < 1 {
-		contentH = 1
-	}
-
-	hint := "· por proyecto"
-	var rows []string
-	if len(m.visible) == 0 {
-		if m.lastScan.IsZero() {
-			rows = append(rows, helpStyle.Render(" escaneando…"))
-		} else {
-			rows = append(rows,
-				"",
-				" "+helpStyle.Render("Aún no hay backups."),
-				"",
-				" "+footerKeyStyle.Render("b")+footerDescStyle.Render(" hace tu primer backup de producción"))
-		}
-	} else {
-		start, end := windowBounds(m.cursor, len(m.visible), contentH)
-		for i := start; i < end; i++ {
-			rows = append(rows, m.renderDashRow(m.visible[i], i == m.cursor, contentW))
-		}
-		if sh := scrollHint(m.cursor, len(m.visible), start, end); sh != "" {
-			hint = "· por proyecto · " + sh
-		}
-	}
-
-	title := lipgloss.JoinHorizontal(lipgloss.Bottom,
-		panelTitleStyle.Render(fmt.Sprintf(" Backups (%d) ", backups.Total(m.folders))),
-		panelSubtitleStyle.Render(hint))
-	// Active (focused) panel: purple border tells the user "navega aquí".
-	box := panelStyleActive.Width(width - 2).Height(height - 2).Render(strings.Join(rows, "\n"))
-	return lipgloss.JoinVertical(lipgloss.Left, title, box)
-}
-
-func (m *Model) renderDashRow(it dashItem, selected bool, w int) string {
-	if it.isHeader {
-		arrow := "▾"
-		if m.collapsed[it.folder] {
-			arrow = "▸"
-		}
-		label := fmt.Sprintf(" %s %s  (%d)", arrow, it.folder, m.folderCount(it.folder))
-		if selected {
-			return rowSelectedStyle.Render(padLine(label, w))
-		}
-		return folderHeaderStyle.Render(label)
-	}
-
-	d := it.dump
-	nameW := w - 34
-	if nameW < 8 {
-		nameW = 8
-	}
-	name := padR(truncate(d.Name, nameW), nameW)
-	size := fmt.Sprintf("%8s", humanSize(d.SizeBytes))
-	date := d.ModTime.Format("2006-01-02 15:04")
-
-	if selected {
-		gl := "✓"
-		if !d.Valid {
-			gl = "✗"
-		}
-		return rowSelectedStyle.Render(padLine(fmt.Sprintf("   %s  %s  %s  %s", gl, name, size, date), w))
-	}
-	return "   " + statusGlyph(d.Valid) + "  " +
-		rowNormalStyle.Render(name) + "  " +
-		sizeStyle.Render(size) + "  " +
-		dateStyle.Render(date)
-}
-
-func (m *Model) renderDetail(width, height int) string {
-	title := lipgloss.JoinHorizontal(lipgloss.Bottom,
-		panelTitleStyle.Render(" Detalle "),
-		panelSubtitleStyle.Render("· de lo seleccionado"))
-
-	var content string
-	switch it := m.curItem(); {
-	case it == nil:
-		content = m.renderOverview(width)
-	case it.isHeader:
-		content = m.renderFolderSummary(it.folder, width)
-	default:
-		content = m.renderDumpDetail(&it.dump, it.folder, width)
-	}
-
-	box := panelStyle.Width(width - 2).Height(height - 2).Render(content)
-	return lipgloss.JoinVertical(lipgloss.Left, title, box)
-}
-
-// renderOverview is the empty/no-selection state: a project-wide summary plus a
-// one-line explanation of how the two panels relate.
-func (m *Model) renderOverview(width int) string {
-	var size int64
-	valid, corrupt := 0, 0
-	var newest time.Time
-	for _, f := range m.folders {
-		for _, d := range f.Dumps {
-			size += d.SizeBytes
-			if d.Valid {
-				valid++
-			} else {
-				corrupt++
-			}
-			if d.ModTime.After(newest) {
-				newest = d.ModTime
-			}
-		}
-	}
-	last := "—"
-	if !newest.IsZero() {
-		last = newest.Format("2006-01-02 15:04")
-	}
-
-	return strings.Join([]string{
-		"",
-		" " + brandStyle.Render("Resumen"),
-		"",
-		" " + detailLabelStyle.Render("proyectos") + statStyle.Render(fmt.Sprintf("%d", len(m.folders))),
-		" " + detailLabelStyle.Render("backups") + statStyle.Render(fmt.Sprintf("%d", backups.Total(m.folders))),
-		" " + detailLabelStyle.Render("tamaño") + statStyle.Render(humanSize(size)),
-		" " + detailLabelStyle.Render("válidos") + okStyle.Render(fmt.Sprintf("%d", valid)) + corruptSuffix(corrupt),
-		" " + detailLabelStyle.Render("último") + detailValueStyle.Render(last),
-		"",
-		" " + helpStyle.Render(strings.Repeat("─", maxInt(10, width-8))),
-		"",
-		" " + detailDimStyle.Render("Izquierda: tus backups por proyecto."),
-		" " + detailDimStyle.Render("Aquí: detalle de lo que elijas."),
-		"",
-		" " + detailDimStyle.Render("prod ─b▶ .dump ─r▶ base local nueva"),
-		" " + helpStyle.Render("pulsa ? para ver qué hace cada cosa"),
-	}, "\n")
-}
-
-// renderFolderSummary is shown when a folder header is selected.
-func (m *Model) renderFolderSummary(name string, width int) string {
-	var f *backups.Folder
-	for i := range m.folders {
-		if m.folders[i].Name == name {
-			f = &m.folders[i]
+	var b strings.Builder
+	width := 0
+	for _, r := range s {
+		rw := lipgloss.Width(string(r))
+		if width+rw > w-1 {
 			break
 		}
+		b.WriteRune(r)
+		width += rw
 	}
-	if f == nil {
+	return b.String() + "…"
+}
+
+// truncateLeft shortens s from the left, keeping the tail (for paths).
+func truncateLeft(s string, w int) string {
+	if w <= 0 {
 		return ""
 	}
-	var size int64
-	valid, corrupt := 0, 0
-	var newest, oldest time.Time
-	for _, d := range f.Dumps {
-		size += d.SizeBytes
-		if d.Valid {
-			valid++
-		} else {
-			corrupt++
-		}
-		if newest.IsZero() || d.ModTime.After(newest) {
-			newest = d.ModTime
-		}
-		if oldest.IsZero() || d.ModTime.Before(oldest) {
-			oldest = d.ModTime
+	if lipgloss.Width(s) <= w {
+		return s
+	}
+	runes := []rune(s)
+	for i := 0; i < len(runes); i++ {
+		tail := string(runes[i:])
+		if lipgloss.Width(tail) <= w-1 {
+			return "…" + tail
 		}
 	}
-	fmtT := func(t time.Time) string {
-		if t.IsZero() {
-			return "—"
+	return "…"
+}
+
+// padLine pads s with spaces to exactly w visible cells (truncating if longer).
+func padLine(s string, w int) string {
+	s = truncate(s, w)
+	if diff := w - lipgloss.Width(s); diff > 0 {
+		return s + strings.Repeat(" ", diff)
+	}
+	return s
+}
+
+// wrapText word-wraps s to lines of at most w visible cells, honoring \n.
+func wrapText(s string, w int) []string {
+	if w < 8 {
+		w = 8
+	}
+	var lines []string
+	for _, para := range strings.Split(s, "\n") {
+		words := strings.Fields(para)
+		if len(words) == 0 {
+			lines = append(lines, "")
+			continue
 		}
-		return t.Format("2006-01-02 15:04")
-	}
-
-	return strings.Join([]string{
-		"",
-		" " + brandStyle.Render("📁 "+name),
-		"",
-		" " + detailLabelStyle.Render("backups") + statStyle.Render(fmt.Sprintf("%d", len(f.Dumps))),
-		" " + detailLabelStyle.Render("tamaño") + statStyle.Render(humanSize(size)),
-		" " + detailLabelStyle.Render("válidos") + okStyle.Render(fmt.Sprintf("%d", valid)) + corruptSuffix(corrupt),
-		" " + detailLabelStyle.Render("reciente") + detailValueStyle.Render(fmtT(newest)),
-		" " + detailLabelStyle.Render("antiguo") + detailValueStyle.Render(fmtT(oldest)),
-		"",
-		" " + helpStyle.Render(strings.Repeat("─", maxInt(10, width-8))),
-		" " + footerKeyStyle.Render("enter") + footerDescStyle.Render(" contraer  ") +
-			footerKeyStyle.Render("r") + footerDescStyle.Render(" restaurar"),
-	}, "\n")
-}
-
-// renderDumpDetail is shown when an individual dump is selected.
-func (m *Model) renderDumpDetail(d *backups.Dump, folder string, width int) string {
-	valid := okStyle.Render("✓ válido")
-	if !d.Valid {
-		valid = errStyle.Render("✗ corrupto")
-	}
-	return strings.Join([]string{
-		"",
-		" " + brandStyle.Render(truncate(d.Name, width-6)),
-		"",
-		" " + detailLabelStyle.Render("proyecto") + detailValueStyle.Render(folder),
-		" " + detailLabelStyle.Render("tamaño") + sizeStyle.Render(humanSize(d.SizeBytes)),
-		" " + detailLabelStyle.Render("objetos") + detailValueStyle.Render(fmt.Sprintf("%d", d.Objects)),
-		" " + detailLabelStyle.Render("creado") + detailValueStyle.Render(d.ModTime.Format("2006-01-02 15:04:05")),
-		" " + detailLabelStyle.Render("estado") + valid,
-		"",
-		" " + detailDimStyle.Render("restaurar → "+truncate(suggestLocalName(d.Path), width-16)),
-		"",
-		" " + helpStyle.Render(strings.Repeat("─", maxInt(10, width-8))),
-		" " + footerKeyStyle.Render("r") + footerDescStyle.Render(" restaurar  ") +
-			footerKeyStyle.Render("v") + footerDescStyle.Render(" verificar  ") +
-			footerKeyStyle.Render("d") + footerDescStyle.Render(" borrar"),
-	}, "\n")
-}
-
-func corruptSuffix(corrupt int) string {
-	if corrupt == 0 {
-		return ""
-	}
-	return "  " + errStyle.Render(fmt.Sprintf("· %d ✗", corrupt))
-}
-
-func (m *Model) renderStatusBar() string {
-	if m.status == "" {
-		return ""
-	}
-	style := statusBarStyle.Width(m.width)
-	if m.statusErr {
-		style = style.Background(colError).Foreground(colWhite)
-	} else {
-		style = style.Background(colAccent).Foreground(colDark)
-	}
-	return style.Render(" " + m.status + " ")
-}
-
-func (m *Model) renderFooter(keys []keyHint) string {
-	var parts []string
-	for _, k := range keys {
-		parts = append(parts,
-			footerKeyStyle.Render(" "+k.key+" "), " ",
-			footerDescStyle.Render(k.desc), "   ")
-	}
-	return footerStyle.Width(m.width).Render(strings.Join(parts, ""))
-}
-
-// ── live run screen (streaming logs) ─────────────────────────────────────────
-
-func (m *Model) renderRunScreen() string {
-	elapsed := time.Since(m.runStart).Round(time.Second)
-	left := headerStyle.Render("🐘 pgflow")
-	mid := "  " + logTitleStyle.Render(spinnerFrame(m.spinner)+" "+m.runLabel)
-	right := panelSubtitleStyle.Render(fmt.Sprintf("%s · %d líneas  ", elapsed, len(m.logLines)))
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(mid) - lipgloss.Width(right)
-	if gap < 0 {
-		gap = 0
-	}
-	header := lipgloss.JoinHorizontal(lipgloss.Top, left, mid, strings.Repeat(" ", gap), right)
-
-	footer := footerStyle.Width(m.width).Render(
-		footerKeyStyle.Render(" ctrl+c ") + " " + footerDescStyle.Render("salir"))
-
-	avail := m.height - lipgloss.Height(header) - lipgloss.Height(footer)
-	if avail < 4 {
-		avail = 4
-	}
-	body := strings.Join(m.tailLogs(avail-2, m.width-4), "\n")
-	box := panelStyleActive.Width(m.width - 2).Height(avail - 2).Render(body)
-
-	return lipgloss.JoinVertical(lipgloss.Left, header, box, footer)
-}
-
-func (m *Model) tailLogs(n, w int) []string {
-	if n < 1 {
-		n = 1
-	}
-	if len(m.logLines) == 0 {
-		return []string{helpStyle.Render("  esperando salida…")}
-	}
-	start := 0
-	if len(m.logLines) > n {
-		start = len(m.logLines) - n
-	}
-	out := make([]string, 0, n)
-	for _, l := range m.logLines[start:] {
-		out = append(out, logLineStyle.Render(truncate(l, w)))
-	}
-	return out
-}
-
-// ── wizard flows ─────────────────────────────────────────────────────────────
-
-func (m *Model) isConfirmStep() bool {
-	return (m.scr == screenBackup && m.step == 3) || (m.scr == screenRestore && m.step == 4)
-}
-
-func (m *Model) renderFlow() string {
-	header := m.renderFlowHeader()
-	footerKeys := flowKeys
-	if m.isConfirmStep() {
-		if m.scr == screenBackup {
-			footerKeys = backupConfirmKeys
-		} else {
-			footerKeys = restoreConfirmKeys
-		}
-	}
-	footer := m.renderFooter(footerKeys)
-	sb := m.renderStatusBar()
-	sbH := 0
-	if sb != "" {
-		sbH = lipgloss.Height(sb)
-	}
-
-	avail := m.height - lipgloss.Height(header) - lipgloss.Height(footer) - sbH
-	if avail < 6 {
-		avail = 6
-	}
-
-	var body string
-	switch {
-	case m.input.Focused():
-		body = lipgloss.Place(m.width, avail, lipgloss.Center, lipgloss.Center, m.renderInputPanel())
-	case m.isConfirmStep():
-		body = lipgloss.Place(m.width, avail, lipgloss.Center, lipgloss.Center, m.renderConfirm())
-	default:
-		body = m.renderPickerPanel(m.width, avail) // lista a pantalla completa, con scroll
-	}
-
-	parts := []string{header, body}
-	if sb != "" {
-		parts = append(parts, sb)
-	}
-	parts = append(parts, footer)
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
-}
-
-func (m *Model) renderFlowHeader() string {
-	left := headerStyle.Render("🐘 pgflow")
-	crumb := "  " + m.crumb()
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(crumb)
-	if gap < 0 {
-		gap = 0
-	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, crumb, strings.Repeat(" ", gap))
-}
-
-func (m *Model) crumb() string {
-	var labels []string
-	var total, cur int
-	if m.scr == screenBackup {
-		labels = []string{"Base", "Carpeta", "Confirmar"}
-		total, cur = 3, m.step
-	} else {
-		labels = []string{"Carpeta", "Backup", "Destino", "Confirmar"}
-		total, cur = 4, m.step
-		if m.step == 31 {
-			cur = 3
-		}
-	}
-	if cur < 1 {
-		cur = 1
-	}
-	if cur > total {
-		cur = total
-	}
-
-	var b strings.Builder
-	b.WriteString(crumbStyle.Render(fmt.Sprintf("Paso %d/%d   ·   ", cur, total)))
-	for i, l := range labels {
-		if i+1 == cur {
-			b.WriteString(crumbActiveStyle.Render("[" + l + "]"))
-		} else {
-			b.WriteString(crumbStyle.Render(l))
-		}
-		if i < len(labels)-1 {
-			b.WriteString(crumbStyle.Render(" ─ "))
-		}
-	}
-	return b.String()
-}
-
-// renderPickerPanel renders the wizard list full-screen, with scroll, so long
-// listas (muchos dumps) ya no se parten ni desbordan la pantalla.
-func (m *Model) renderPickerPanel(width, height int) string {
-	total := len(m.pick.items)
-	contentW := width - 4
-	if contentW < 20 {
-		contentW = 20
-	}
-	contentH := height - 2
-	if contentH < 1 {
-		contentH = 1
-	}
-
-	hint := ""
-	var rows []string
-	if total == 0 {
-		rows = append(rows, helpStyle.Render("  (vacío)"))
-	} else {
-		start, end := windowBounds(m.pick.cursor, total, contentH)
-		for i := start; i < end; i++ {
-			rows = append(rows, m.renderPickRow(m.pick.items[i], i == m.pick.cursor, contentW))
-		}
-		hint = "· " + scrollHint(m.pick.cursor, total, start, end)
-	}
-
-	title := lipgloss.JoinHorizontal(lipgloss.Bottom,
-		panelTitleStyle.Render(" "+m.pick.title+" "),
-		panelSubtitleStyle.Render(hint))
-	box := panelStyleActive.Width(width - 2).Height(height - 2).Render(strings.Join(rows, "\n"))
-	return lipgloss.JoinVertical(lipgloss.Left, title, box)
-}
-
-// renderPickRow renders one option on a single line: " ✓ label … hint" con el
-// hint alineado a la derecha y el label truncado para que quepa (nunca wrap).
-func (m *Model) renderPickRow(it pickItem, selected bool, w int) string {
-	gl := " "
-	switch it.mark {
-	case pickMarkValid:
-		gl = "✓"
-	case pickMarkInvalid:
-		gl = "✗"
-	}
-	label := it.label
-	maxLabel := w - 3 - lipgloss.Width(it.hint) - 2
-	if maxLabel < 6 {
-		maxLabel = 6
-	}
-	if lipgloss.Width(label) > maxLabel {
-		label = truncate(label, maxLabel)
-	}
-	gap := w - 3 - lipgloss.Width(label) - lipgloss.Width(it.hint)
-	if gap < 1 {
-		gap = 1
-	}
-
-	if selected {
-		line := " " + gl + " " + label + strings.Repeat(" ", gap) + it.hint
-		return rowSelectedStyle.Render(padLine(line, w))
-	}
-
-	glyph := gl
-	switch it.mark {
-	case 1:
-		glyph = okStyle.Render("✓")
-	case -1:
-		glyph = errStyle.Render("✗")
-	}
-	return " " + glyph + " " + rowNormalStyle.Render(label) +
-		strings.Repeat(" ", gap) + helpStyle.Render(it.hint)
-}
-
-func (m *Model) renderInputPanel() string {
-	var title, hint string
-	switch m.inputPurpose {
-	case inpNewFolder:
-		title, hint = "📁  Nueva carpeta", "Se crea dentro de "+m.cfg.BackupDir
-	case inpNewDBName:
-		title, hint = "🗄  Nombre de la base nueva", "Si ya existe, se reemplazará (DROP + CREATE)."
-	case inpConfigField:
-		name := "valor"
-		if m.cfgCursor >= 0 && m.cfgCursor < len(m.cfgFields) {
-			f := m.cfgFields[m.cfgCursor]
-			name = f.section + " · " + f.label
-		}
-		title, hint = "✎  Editar "+name, "Enter guarda · Esc cancela"
-	case inpDumpName:
-		title, hint = "✎  Nombre del archivo", "Se guarda en la carpeta destino · Enter ok · Esc cancela"
-	case inpFolderPrefix:
-		title, hint = "🏷  Prefijo de la carpeta", "Se aplica a los dumps de esta carpeta · vacío = sin prefijo"
-	case inpTemplate:
-		title, hint = "🧩  Plantilla del nombre", "tokens: "+naming.Tokens+" · vacío = por defecto"
-	}
-	w := m.confirmWidth()
-	content := strings.Join([]string{
-		"",
-		modalTitleStyle.Render(title),
-		"",
-		" " + helpStyle.Render(truncate(hint, w-8)),
-		"",
-		" " + m.input.View(),
-		"",
-		" " + footerKeyStyle.Render("enter") + footerDescStyle.Render("  ok   ") +
-			footerKeyStyle.Render("esc") + footerDescStyle.Render("  cancelar"),
-		"",
-	}, "\n")
-	return modalBoxStyle.Width(w).Render(content)
-}
-
-func (m *Model) renderConfirm() string {
-	w := m.confirmWidth()
-	valW := w - 17
-	if valW < 12 {
-		valW = 12
-	}
-	field := func(label, value string, leftTrunc bool) string {
-		v := value
-		if leftTrunc {
-			v = truncateLeft(value, valW)
-		} else {
-			v = truncate(value, valW)
-		}
-		return "  " + modalLabelStyle.Render(padR(label, 9)) + " " + modalValueStyle.Render(v)
-	}
-
-	if m.scr == screenBackup {
-		origin := fmt.Sprintf("%s@%s:%s · túnel %s",
-			m.cfg.Prod.User, m.cfg.Prod.Host, m.cfg.Prod.Port, quoteOrDash(m.cfg.ProdSSH))
-		folderLabel := filepathBase(m.bkFolder)
-		if m.bkPrefix != "" {
-			folderLabel += "  (prefijo: " + m.bkPrefix + ")"
-		}
-		rows := []string{
-			modalTitleStyle.Render("💾  Resumen del backup"),
-			"",
-			field("base", m.bkDB, false),
-			field("origen", origin, false),
-			field("carpeta", folderLabel, false),
-			field("plantilla", m.bkTemplate, true),
-			field("archivo", m.bkFile, true),
-			"",
-			modalHintStyle.Render(truncate("  tokens: "+naming.Tokens, w-6)),
-			modalHintStyle.Render(truncate("  ⓘ el rol debe poder leer toda la base (GRANT pg_read_all_data).", w-6)),
-			"",
-			confirmButtons("Sí, ejecutar el backup", false),
-		}
-		return modalBoxStyle.Width(w).Render(strings.Join(rows, "\n"))
-	}
-
-	replace := m.rsMode == "REPLACE"
-	titleStyle, boxStyle := modalTitleStyle, modalBoxStyle
-	modeStyled := okStyle.Render("crear nueva")
-	if replace {
-		titleStyle, boxStyle = modalTitleWarnStyle, modalWarnStyle
-		modeStyled = modalDangerStyle.Render("reemplazar · DROP + CREATE (irreversible)")
-	}
-	dest := fmt.Sprintf("%s  ·  %s@%s:%s",
-		m.rsTarget, m.cfg.Local.User, m.cfg.Local.Host, m.cfg.Local.Port)
-	rows := []string{
-		titleStyle.Render("Resumen del restore"),
-		"",
-		field("backup", filepathBase(m.rsDump), false),
-		field("destino", dest, false),
-		"  " + modalLabelStyle.Render(padR("modo", 8)) + " " + modeStyled,
-		"",
-		modalHintStyle.Render(truncate("  Restore con --single-transaction (todo o nada).", w-6)),
-		"",
-		confirmButtons("Sí, restaurar ahora", replace),
-	}
-	return boxStyle.Width(w).Render(strings.Join(rows, "\n"))
-}
-
-func confirmButtons(yesLabel string, danger bool) string {
-	yesKey := modalButtonKeyStyle.Render(" enter ")
-	if danger {
-		yesKey = modalButtonDangerKeyStyle.Render(" enter ")
-	}
-	return "  " + lipgloss.JoinHorizontal(lipgloss.Center,
-		yesKey, modalButtonDescStyle.Render("  "+yesLabel+"    "),
-		modalButtonCancelKeyStyle.Render(" esc "), modalButtonDescStyle.Render("  cancelar"))
-}
-
-// ── config screen ────────────────────────────────────────────────────────────
-
-func (m *Model) renderConfig() string {
-	header := m.renderConfigHeader()
-	footer := m.renderFooter(configKeys)
-	sb := m.renderStatusBar()
-	sbH := 0
-	if sb != "" {
-		sbH = lipgloss.Height(sb)
-	}
-	avail := m.height - lipgloss.Height(header) - lipgloss.Height(footer) - sbH
-	if avail < 6 {
-		avail = 6
-	}
-
-	var body string
-	if m.input.Focused() {
-		body = lipgloss.Place(m.width, avail, lipgloss.Center, lipgloss.Center, m.renderInputPanel())
-	} else {
-		w := m.modalWidth()
-		rows := []string{
-			panelTitleStyle.Render(" Conexiones "),
-			" " + panelSubtitleStyle.Render("de dónde sale el backup · a dónde se restaura · dónde se guarda"),
-			"",
-		}
-		lastSection := ""
-		for i, f := range m.cfgFields {
-			if f.section != lastSection {
-				if lastSection != "" {
-					rows = append(rows, "")
-				}
-				lastSection = f.section
-				rows = append(rows, m.cfgSectionHeader(f.section))
-			}
-			rows = append(rows, m.cfgFieldRow(i, f, w))
-		}
-		rows = append(rows, "", " "+helpStyle.Render("enter editar · l / p probar conexión · esc volver"))
-		panel := modalBoxStyle.Width(w).Render(strings.Join(rows, "\n"))
-		body = lipgloss.Place(m.width, avail, lipgloss.Center, lipgloss.Center, panel)
-	}
-
-	parts := []string{header, body}
-	if sb != "" {
-		parts = append(parts, sb)
-	}
-	parts = append(parts, footer)
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
-}
-
-func (m *Model) renderConfigHeader() string {
-	left := headerStyle.Render("🐘 pgflow")
-	mid := "  " + brandStyle.Render("Configuración de conexiones")
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(mid)
-	if gap < 0 {
-		gap = 0
-	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, left, mid, strings.Repeat(" ", gap))
-}
-
-// cfgSectionHeader renders a group header with a role description and a live
-// connection badge, so it's obvious what LOCAL / PRODUCCIÓN / BACKUPS are.
-func (m *Model) cfgSectionHeader(section string) string {
-	var title, desc, status string
-	switch section {
-	case "LOCAL":
-		title, desc = "LOCAL", "tu PostgreSQL — destino del restore"
-		status = m.localBadge()
-	case "PROD":
-		title, desc = "PRODUCCIÓN", "vía túnel SSH — origen del backup"
-		status = m.prodBadge()
-	case "BACKUPS":
-		title, desc = "BACKUPS", "carpeta donde se guardan los .dump"
-	}
-	out := " " + sectionTitleStyle.Render(title)
-	if status != "" {
-		out += "  " + status
-	}
-	return out + "  " + panelSubtitleStyle.Render("· "+desc)
-}
-
-func (m *Model) localBadge() string {
-	switch {
-	case !m.statusKnown:
-		return helpStyle.Render("comprobando…")
-	case m.localOK:
-		return okStyle.Render("✓ conecta")
-	default:
-		return errStyle.Render("✗ sin conexión")
-	}
-}
-
-func (m *Model) prodBadge() string {
-	switch {
-	case !m.statusKnown:
-		return helpStyle.Render("comprobando…")
-	case m.prodOK:
-		return okStyle.Render("✓ conecta")
-	case m.tunnelOK:
-		return warnStyle.Render("túnel ok · sin auth")
-	default:
-		return errStyle.Render("✗ túnel cerrado")
-	}
-}
-
-func (m *Model) cfgFieldRow(i int, f cfgField, w int) string {
-	raw := f.get(m.cfg)
-	val := raw
-	if f.secret && raw != "" {
-		val = "••••"
-	}
-	label := padR(f.label, 14)
-	if i == m.cfgCursor {
-		shown := val
-		if shown == "" {
-			shown = "(vacío — enter para editar)"
-		}
-		return rowSelectedStyle.Render(padLine("   "+label+" "+shown, w-8))
-	}
-	styledVal := detailValueStyle.Render(val)
-	if val == "" {
-		styledVal = helpStyle.Render("(vacío)")
-	}
-	return "   " + detailDimStyle.Render(label) + " " + styledVal
-}
-
-// ── modals / running ─────────────────────────────────────────────────────────
-
-func (m *Model) helpWidth() int {
-	w := m.width - 6
-	if w > 96 {
-		w = 96
-	}
-	if w < 60 {
-		w = 60
-	}
-	return w
-}
-
-// renderHelp explains what each action does and the prod → archivo → local flow,
-// so the direction/purpose is unambiguous without reading docs.
-func (m *Model) renderHelp() string {
-	w := m.helpWidth()
-	flow := brandStyle.Render("prod") + dateStyle.Render(" ──") + okStyle.Render("b") + dateStyle.Render("──▶ ") +
-		statStyle.Render("archivo .dump") + dateStyle.Render(" ──") + okStyle.Render("r") + dateStyle.Render("──▶ ") +
-		brandStyle.Render("base local nueva")
-	row := func(k, d string) string {
-		return "  " + footerKeyStyle.Render(padR(k, 8)) + footerDescStyle.Render(truncate(d, w-14))
-	}
-	rows := []string{
-		modalTitleStyle.Render("pgflow · ¿qué hace cada cosa?"),
-		"",
-		"  " + flow,
-		"",
-		row("b", "trae una base de PRODUCCIÓN y la guarda como .dump (tu respaldo)"),
-		row("r", "carga un .dump en una base LOCAL nueva (o reemplaza una)"),
-		row("v", "verifica que un .dump no esté corrupto"),
-		row("d", "borra un .dump del disco"),
-		row("t", "abre / cierra el túnel SSH a producción"),
-		row("c", "configura conexiones (local · prod · carpeta)"),
-		row("j/k", "navegar · enter abrir/restaurar · ^r refrescar · q salir"),
-		"",
-		modalDividerStyle.Render(strings.Repeat("─", w-8)),
-		"",
-		"  " + modalHintStyle.Render(truncate("El rol de prod necesita lectura total: GRANT pg_read_all_data TO <rol>;", w-6)),
-		"",
-		"  " + modalButtonCancelKeyStyle.Render(" enter ") + modalButtonDescStyle.Render("  cerrar"),
-	}
-	return modalBoxStyle.Width(w).Render(strings.Join(rows, "\n"))
-}
-
-func (m *Model) renderModal() string {
-	w := m.modalWidth()
-	switch m.modal {
-	case modalHelp:
-		return m.renderHelp()
-	case modalError:
-		rows := []string{modalTitleErrorStyle.Render("✗  " + m.errTitle), ""}
-		for i, ln := range strings.Split(m.errText, "\n") {
-			switch {
-			case strings.TrimSpace(ln) == "":
-				rows = append(rows, "")
-			case strings.Contains(ln, "GRANT") || strings.HasPrefix(ln, "  "):
-				rows = append(rows, "  "+sizeStyle.Render(truncate(strings.TrimLeft(ln, " "), w-10)))
-			case i == 0:
-				rows = append(rows, "  "+modalValueStyle.Render(truncate(ln, w-10)))
-			default:
-				rows = append(rows, "  "+modalHintStyle.Render(truncate(ln, w-10)))
+		cur := words[0]
+		for _, word := range words[1:] {
+			if lipgloss.Width(cur)+1+lipgloss.Width(word) > w {
+				lines = append(lines, cur)
+				cur = word
+			} else {
+				cur += " " + word
 			}
 		}
-		rows = append(rows,
-			"",
-			modalDividerStyle.Render(strings.Repeat("─", w-8)),
-			"",
-			"  "+modalButtonCancelKeyStyle.Render(" enter ")+modalButtonDescStyle.Render("  cerrar"))
-		return modalErrorStyle.Width(w).Render(strings.Join(rows, "\n"))
-	case modalConfirmDelete:
-		rows := []string{
-			modalTitleWarnStyle.Render("🗑  Borrar backup"),
-			"",
-			"  " + modalLabelStyle.Render(padR("archivo", 8)) + " " + modalValueStyle.Render(truncate(m.delName, w-14)),
-			"",
-			modalHintStyle.Render("  Elimina el dump del disco. No se puede deshacer."),
-			"",
-			"  " + modalButtonDangerKeyStyle.Render(" y/enter ") + modalButtonDescStyle.Render("  sí, borrar    ") +
-				modalButtonCancelKeyStyle.Render(" n/esc ") + modalButtonDescStyle.Render("  cancelar"),
-		}
-		return modalWarnStyle.Width(w).Render(strings.Join(rows, "\n"))
+		lines = append(lines, cur)
 	}
-	return ""
+	return lines
 }
 
-func (m *Model) renderRunning() string {
-	content := strings.Join([]string{
-		"",
-		"  " + brandStyle.Render(spinnerFrame(m.spinner)) + "   " + modalValueStyle.Render(m.runLabel),
-		"",
-	}, "\n")
-	return modalBoxStyle.Width(m.modalWidth()).Render(content)
-}
-
-// ── small render helpers ─────────────────────────────────────────────────────
-
+// humanSize formats a byte count as a short human-readable string.
 func humanSize(b int64) string {
-	const unit = 1024
-	if b < unit {
+	const u = 1024
+	if b < u {
 		return fmt.Sprintf("%dB", b)
 	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
+	div, exp := int64(u), 0
+	for n := b / u; n >= u; n /= u {
+		div *= u
 		exp++
 	}
 	return fmt.Sprintf("%.1f%cB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
-func padR(s string, n int) string {
-	r := []rune(s)
-	if len(r) >= n {
-		return string(r[:n])
-	}
-	return s + strings.Repeat(" ", n-len(r))
-}
-
-func truncate(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	if n == 1 {
-		return "…"
-	}
-	return string(r[:n-1]) + "…"
-}
-
-// truncateLeft keeps the tail of a string (useful for paths), prefixing "…".
-func truncateLeft(s string, n int) string {
-	if n <= 0 {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	if n == 1 {
-		return "…"
-	}
-	return "…" + string(r[len(r)-(n-1):])
-}
-
-// windowBounds returns the [start,end) slice of `total` items to render in `n`
-// rows, keeping `cursor` visible (centered once the list scrolls).
-func windowBounds(cursor, total, n int) (int, int) {
-	if n <= 0 || total <= n {
+// windowBounds returns the [start, end) window of total rows that keeps the
+// cursor visible within a window of win rows.
+func windowBounds(cursor, total, win int) (int, int) {
+	if win <= 0 || total <= win {
 		return 0, total
 	}
-	start := cursor - n/2
+	start := cursor - win/2
 	if start < 0 {
 		start = 0
 	}
-	if start > total-n {
-		start = total - n
+	if start+win > total {
+		start = total - win
 	}
-	return start, start + n
-}
-
-// scrollHint shows "pos/total" with ↑/↓ when there are items off-screen.
-func scrollHint(cursor, total, start, end int) string {
-	if total == 0 {
-		return ""
-	}
-	s := fmt.Sprintf("%d/%d", cursor+1, total)
-	if start > 0 {
-		s = "↑ " + s
-	}
-	if end < total {
-		s += " ↓"
-	}
-	return s
-}
-
-func padLine(s string, target int) string {
-	w := lipgloss.Width(s)
-	if w >= target {
-		return s
-	}
-	return s + strings.Repeat(" ", target-w)
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-func filepathBase(p string) string {
-	if i := strings.LastIndexByte(p, '/'); i >= 0 {
-		return p[i+1:]
-	}
-	return p
-}
-
-func quoteOrDash(s string) string {
-	if s == "" {
-		return "—"
-	}
-	return "'" + s + "'"
+	return start, start + win
 }
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-func spinnerFrame(i int) string {
-	if i < 0 {
-		i = 0
+// ── top-level View ───────────────────────────────────────────────────────────
+
+func (m *Model) View() string {
+	if m.width <= 0 || m.height <= 0 {
+		return "pgflower — waiting for the terminal size…"
 	}
-	return spinnerFrames[i%len(spinnerFrames)]
+	switch {
+	case m.modal != modalNone:
+		return m.renderModal()
+	case m.running:
+		return m.renderRun()
+	case m.browser != nil:
+		return m.renderBrowser()
+	case m.wiz.active:
+		return m.renderWizard()
+	default:
+		return m.renderTree()
+	}
+}
+
+// ── tree screen ──────────────────────────────────────────────────────────────
+
+func (m *Model) renderTree() string {
+	statusH := 0
+	if m.status != "" {
+		statusH = 1
+	}
+	bodyH := m.height - 2 - statusH
+	if bodyH < 3 {
+		bodyH = 3
+	}
+	leftW := m.width * 35 / 100
+	if leftW < 30 {
+		leftW = 30
+	}
+	if leftW > 55 {
+		leftW = 55
+	}
+	if leftW > m.width-24 {
+		leftW = max(20, m.width-24)
+	}
+	rightW := m.width - leftW
+
+	var b strings.Builder
+	b.WriteString(m.renderHeader())
+	b.WriteByte('\n')
+	b.WriteString(lipgloss.JoinHorizontal(lipgloss.Top,
+		m.renderNavPane(leftW, bodyH),
+		m.renderDetailsPane(rightW, bodyH),
+	))
+	b.WriteByte('\n')
+	b.WriteString(m.renderTreeFooter())
+	if m.status != "" {
+		b.WriteByte('\n')
+		b.WriteString(m.renderStatusLine())
+	}
+	return b.String()
+}
+
+func (m *Model) renderHeader() string {
+	parts := []string{"pgflower"}
+	for i, s := range m.cfg.Servers {
+		badge := "·"
+		switch {
+		case m.serverOK[i]:
+			badge = "✓"
+		case m.serverErr[i] != "":
+			badge = "✗"
+		}
+		if s.SSHAlias != "" && !m.tunnelUp[i] && !m.serverOK[i] {
+			badge = "○"
+		}
+		parts = append(parts, fmt.Sprintf("%s %s", s.Name, badge))
+	}
+	parts = append(parts, fmt.Sprintf("%d backup(s)", backups.Total(m.folders)))
+	parts = append(parts, time.Now().Format("15:04:05"))
+	line := truncate(strings.Join(parts, "  ·  "), m.width-2)
+	return headerStyle.Render(padLine(line, m.width-2))
+}
+
+func (m *Model) renderTreeFooter() string {
+	keys := "↑↓ navigate · enter open · ←→ collapse/expand · w wizard · b backup · r restore · v verify · d delete · t test · o tunnel · a add server · ^r refresh · ? help · q quit"
+	return footerStyle.Render(padLine(truncate(keys, m.width-2), m.width-2))
+}
+
+func (m *Model) renderStatusLine() string {
+	st := detailValueStyle
+	if m.statusErr {
+		st = errStyle
+	}
+	return st.Render(padLine(truncate(m.status, m.width), m.width))
+}
+
+// renderNavPane renders the left navigation tree panel. w and h are the
+// panel's total dimensions including border and padding.
+func (m *Model) renderNavPane(w, h int) string {
+	innerW := max(10, w-4)
+	innerH := max(1, h-2)
+	lines := []string{panelTitleStyle.Render("Navigation")}
+	win := innerH - 1
+	if win < 1 {
+		win = 1
+	}
+	total := len(m.nodes)
+	start, end := windowBounds(m.cursor, total, win)
+	for i := start; i < end && len(lines) < innerH; i++ {
+		lines = append(lines, m.renderTreeRow(m.nodes[i], i == m.cursor, innerW))
+	}
+	if (start > 0 || end < total) && len(lines) < innerH {
+		lines = append(lines, dimStyle.Render(truncate(fmt.Sprintf("… %d/%d ↑↓", m.cursor+1, total), innerW)))
+	}
+	content := strings.Join(lines, "\n")
+	return panelStyleActive.Width(w).Height(h).Render(content)
+}
+
+func (m *Model) renderTreeRow(n treeNode, selected bool, w int) string {
+	indent := strings.Repeat("  ", n.depth)
+	glyph := "  "
+	if n.expandKey != "" {
+		if n.expanded {
+			glyph = "▾ "
+		} else {
+			glyph = "▸ "
+		}
+	}
+	label := n.label
+	if n.kind == nkDump && n.folderIdx >= 0 && n.folderIdx < len(m.folders) {
+		f := m.folders[n.folderIdx]
+		if n.dumpIdx >= 0 && n.dumpIdx < len(f.Dumps) {
+			if f.Dumps[n.dumpIdx].Valid {
+				label = "✓ " + label
+			} else {
+				label = "✗ " + label
+			}
+		}
+	}
+	plain := truncate(indent+glyph+label, w)
+	if selected {
+		// Selected rows: plain text + padding, wrapped in one style (avoids
+		// nested ANSI sequences that break the reset).
+		return rowSelectedStyle.Render(padLine(plain, w))
+	}
+	var st lipgloss.Style
+	switch n.kind {
+	case nkServersRoot, nkBackupsRoot:
+		st = treeRootStyle
+	case nkServer:
+		st = treeServerStyle
+	case nkDatabase:
+		st = treeDBStyle
+	case nkFolder:
+		st = treeFolderStyle
+	case nkDump:
+		st = treeDumpStyle
+	default:
+		st = dimStyle
+	}
+	return st.Render(plain)
+}
+
+// ── details pane ─────────────────────────────────────────────────────────────
+
+func detailRow(label, value string, w int) string {
+	return detailLabelStyle.Render(truncate(label, 14)) + detailValueStyle.Render(truncate(value, max(8, w-14)))
+}
+
+func actionLine(key, desc string, w int) string {
+	k := fmt.Sprintf("%-8s", truncate(key, 8))
+	return footerKeyStyle.Render(k) + footerDescStyle.Render(truncate(desc, max(8, w-8)))
+}
+
+func (m *Model) renderDetailsPane(w, h int) string {
+	innerW := max(10, w-4)
+	innerH := max(1, h-2)
+	lines := []string{panelTitleStyle.Render("Details")}
+	n := m.curNode()
+	if n == nil {
+		lines = append(lines, dimStyle.Render("No selection"))
+	} else {
+		lines = append(lines, m.detailLines(n, innerW)...)
+	}
+	if len(lines) > innerH {
+		lines = lines[:innerH]
+	}
+	content := strings.Join(lines, "\n")
+	return panelStyle.Width(w).Height(h).Render(content)
+}
+
+func (m *Model) detailLines(n *treeNode, w int) []string {
+	switch n.kind {
+	case nkServersRoot:
+		return []string{
+			sectionTitleStyle.Render("Servers"),
+			"",
+			detailRow("Configured", fmt.Sprintf("%d", len(m.cfg.Servers)), w),
+			detailRow("Config file", truncateLeft(config.Path(), max(8, w-14)), w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("a", "Add a server (URI or host)", w),
+			actionLine("w", "Open the guided wizard", w),
+			actionLine("enter", "Expand / collapse", w),
+		}
+	case nkServer:
+		if n.serverIdx < 0 || n.serverIdx >= len(m.cfg.Servers) {
+			return []string{dimStyle.Render("Unknown server")}
+		}
+		s := m.cfg.Servers[n.serverIdx]
+		conn, _ := s.Conn()
+		status := dimStyle.Render("· status unknown")
+		switch {
+		case m.serverOK[n.serverIdx]:
+			status = okStyle.Render("✓ reachable — PostgreSQL " + m.serverVer[n.serverIdx])
+		case s.SSHAlias != "" && !m.tunnelUp[n.serverIdx]:
+			status = warnStyle.Render("○ SSH tunnel closed")
+		case m.serverErr[n.serverIdx] != "":
+			status = errStyle.Render("✗ " + truncate(m.serverErr[n.serverIdx], max(8, w-14)))
+		}
+		alias := s.SSHAlias
+		if alias == "" {
+			alias = "—"
+		}
+		lines := []string{
+			sectionTitleStyle.Render(s.Name),
+			"",
+			detailRow("Host", conn.Host, w),
+			detailRow("Port", conn.Port, w),
+			detailRow("User", conn.User, w),
+			detailRow("SSH alias", alias, w),
+			detailRow("Status", status, w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("enter", "Show databases", w),
+			actionLine("t", "Test connection", w),
+		}
+		if s.SSHAlias != "" {
+			lines = append(lines, actionLine("o", "Open / close SSH tunnel", w))
+		}
+		lines = append(lines,
+			actionLine("b", "Backup…", w),
+			actionLine("r", "Restore…", w),
+		)
+		return lines
+	case nkDatabase:
+		serverName := "?"
+		if n.serverIdx >= 0 && n.serverIdx < len(m.cfg.Servers) {
+			serverName = m.cfg.Servers[n.serverIdx].Name
+		}
+		size, tables := "loading…", "…"
+		if info, ok := m.dbInfoCache[fmt.Sprintf("%d:%s", n.serverIdx, n.db)]; ok {
+			if info.err != "" {
+				size = truncate(info.err, max(8, w-14))
+			} else {
+				size = info.size
+				tables = strconv.Itoa(info.tables)
+			}
+		}
+		return []string{
+			sectionTitleStyle.Render(n.db),
+			"",
+			detailRow("Database", n.db, w),
+			detailRow("Server", serverName, w),
+			detailRow("Size", sizeStyle.Render(size), w),
+			detailRow("Tables", tables, w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("enter", "Choose operation", w),
+			actionLine("b", "Backup this database…", w),
+			actionLine("r", "Restore into this database…", w),
+		}
+	case nkBackupsRoot:
+		var totalBytes int64
+		for _, f := range m.folders {
+			for _, d := range f.Dumps {
+				totalBytes += d.SizeBytes
+			}
+		}
+		return []string{
+			sectionTitleStyle.Render("Backups"),
+			"",
+			detailRow("Directory", truncateLeft(m.cfg.BackupDir, max(8, w-14)), w),
+			detailRow("Dump files", fmt.Sprintf("%d", backups.Total(m.folders)), w),
+			detailRow("Total size", sizeStyle.Render(humanSize(totalBytes)), w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("^r", "Rescan the backup directory", w),
+			actionLine("w", "Open the guided wizard", w),
+		}
+	case nkFolder:
+		if n.folderIdx < 0 || n.folderIdx >= len(m.folders) {
+			return []string{dimStyle.Render("(no backups yet)")}
+		}
+		f := m.folders[n.folderIdx]
+		var totalBytes int64
+		newest := "—"
+		for _, d := range f.Dumps {
+			totalBytes += d.SizeBytes
+		}
+		if len(f.Dumps) > 0 {
+			newest = f.Dumps[0].ModTime.Format("2006-01-02 15:04")
+		}
+		return []string{
+			sectionTitleStyle.Render(f.Name),
+			"",
+			detailRow("Path", truncateLeft(f.Path, max(8, w-14)), w),
+			detailRow("Dumps", fmt.Sprintf("%d", len(f.Dumps)), w),
+			detailRow("Total size", sizeStyle.Render(humanSize(totalBytes)), w),
+			detailRow("Newest", dateStyle.Render(newest), w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("enter", "Expand / collapse", w),
+		}
+	case nkDump:
+		if n.folderIdx < 0 || n.folderIdx >= len(m.folders) {
+			return []string{dimStyle.Render("Unknown dump")}
+		}
+		f := m.folders[n.folderIdx]
+		if n.dumpIdx < 0 || n.dumpIdx >= len(f.Dumps) {
+			return []string{dimStyle.Render("Unknown dump")}
+		}
+		d := f.Dumps[n.dumpIdx]
+		status := statusGlyph(d.Valid) + " " + detailValueStyle.Render("valid")
+		if !d.Valid {
+			status = statusGlyph(false) + " " + errStyle.Render("corrupt or unreadable")
+		}
+		return []string{
+			sectionTitleStyle.Render(d.Name),
+			"",
+			detailRow("Path", truncateLeft(d.Path, max(8, w-14)), w),
+			detailRow("Size", sizeStyle.Render(humanSize(d.SizeBytes)), w),
+			detailRow("Created", dateStyle.Render(d.ModTime.Format("2006-01-02 15:04")), w),
+			detailRow("Objects", strconv.Itoa(d.Objects), w),
+			detailRow("Status", status, w),
+			"",
+			sectionTitleStyle.Render("Actions"),
+			actionLine("enter", "Restore this dump…", w),
+			actionLine("v", "Verify integrity", w),
+			actionLine("r", "Restore this dump…", w),
+			actionLine("d", "Delete…", w),
+		}
+	default:
+		return []string{dimStyle.Render("Nothing to show here yet.")}
+	}
+}
+
+// ── wizard ───────────────────────────────────────────────────────────────────
+
+func (m *Model) renderWizard() string {
+	innerW := max(20, min(m.width-8, 100))
+	lines := []string{
+		brandStyle.Render("pgflower") + dimStyle.Render("  —  guided wizard"),
+		"",
+		m.renderCrumb(),
+		"",
+	}
+	switch m.wiz.step {
+	case wsServer, wsDatabase, wsOperation:
+		lines = append(lines, m.renderPickerLines(innerW)...)
+	case wsOptions:
+		lines = append(lines, m.renderOptionsLines(innerW)...)
+	case wsConfirm:
+		lines = append(lines, m.renderConfirmLines(innerW)...)
+	case wsDumpPick:
+		lines = append(lines, dimStyle.Render("Opening the file browser…"))
+	}
+	if m.input.Focused() {
+		lines = append(lines, "", m.input.View())
+	}
+	lines = append(lines, "", m.wizardFooter(innerW))
+	if len(lines) > m.height-2 {
+		lines = lines[:m.height-2]
+	}
+	content := strings.Join(lines, "\n")
+	return panelStyle.Width(m.width).Height(m.height).Render(content)
+}
+
+func (m *Model) renderCrumb() string {
+	steps := []struct {
+		id   wizStep
+		name string
+	}{
+		{wsServer, "Server"},
+		{wsDatabase, "Database"},
+		{wsOperation, "Operation"},
+		{wsDumpPick, "Dump file"},
+		{wsOptions, "Options"},
+		{wsConfirm, "Confirm"},
+	}
+	var b strings.Builder
+	for i, s := range steps {
+		if i > 0 {
+			b.WriteString(crumbStyle.Render(" ─ "))
+		}
+		if s.id == m.wiz.step {
+			b.WriteString(crumbActiveStyle.Render("[" + s.name + "]"))
+		} else {
+			b.WriteString(crumbStyle.Render(s.name))
+		}
+	}
+	return b.String()
+}
+
+func (m *Model) renderPickerLines(w int) []string {
+	p := m.wiz.pick
+	lines := []string{panelTitleStyle.Render(p.title), ""}
+	win := max(3, m.height-14)
+	start, end := windowBounds(p.cursor, len(p.items), win)
+	for i := start; i < end; i++ {
+		it := p.items[i]
+		if i == p.cursor {
+			plain := truncate(it.label+"  "+it.hint, w)
+			lines = append(lines, rowSelectedStyle.Render(padLine(plain, w)))
+			continue
+		}
+		line := optLabelStyle.Render(truncate(it.label, w))
+		if it.hint != "" {
+			hintW := max(8, w-lipgloss.Width(it.label)-2)
+			line += pickHintStyle.Render("  " + truncate(it.hint, hintW))
+		}
+		lines = append(lines, line)
+	}
+	if len(p.items) == 0 {
+		lines = append(lines, dimStyle.Render("(no entries)"))
+	}
+	if start > 0 || end < len(p.items) {
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("… %d/%d ↑↓", p.cursor+1, len(p.items))))
+	}
+	return lines
+}
+
+func (m *Model) renderOptionsLines(w int) []string {
+	lines := []string{panelTitleStyle.Render("Options"), ""}
+	for i := range m.wiz.opts {
+		f := &m.wiz.opts[i]
+		val := m.optDisplayValue(f)
+		label := fmt.Sprintf("%-22s", truncate(f.label, 22))
+		if i == m.wiz.optCursor {
+			plain := truncate(label+" "+val, w)
+			lines = append(lines, rowSelectedStyle.Render(padLine(plain, w)))
+			continue
+		}
+		valueStyle := optValueStyle
+		if f.kind == optInfo {
+			valueStyle = dimStyle
+		}
+		lines = append(lines, optLabelStyle.Render(label)+valueStyle.Render(truncate(val, max(8, w-23))))
+	}
+	lines = append(lines, "")
+	if f := m.curOptField(); f != nil {
+		for _, l := range wrapText(f.explain, w) {
+			lines = append(lines, explainStyle.Render(l))
+		}
+	}
+	return lines
+}
+
+func (m *Model) renderConfirmLines(w int) []string {
+	wz := &m.wiz
+	row := func(label, value string) string {
+		return detailLabelStyle.Render(truncate(label, 14)) + detailValueStyle.Render(truncate(value, max(8, w-14)))
+	}
+	lines := []string{panelTitleStyle.Render("Confirm"), ""}
+	if wz.op == wizOpBackup {
+		lines = append(lines,
+			row("Operation", "Backup"),
+			row("Server", wz.server.Name),
+			row("Database", wz.db),
+			row("Directory", truncateLeft(wz.bkDir, max(8, w-14))),
+			row("File", wz.bkFile),
+			row("Compression", m.optDisplayValue(&optField{key: "bkCompression"})),
+			row("Schema only", boolStr(wz.bkOpts.SchemaOnly)),
+			row("Data only", boolStr(wz.bkOpts.DataOnly)),
+		)
+	} else {
+		lines = append(lines,
+			row("Operation", "Restore"),
+			row("Server", wz.server.Name),
+			row("Dump file", truncateLeft(wz.rsDump, max(8, w-14))),
+			row("Target DB", wz.db),
+			row("Target mode", wz.restoreMode()),
+			row("Clean", boolStr(wz.rsOpts.Clean)),
+			row("Single tx", boolStr(wz.rsOpts.SingleTransaction)),
+			row("Exit on error", boolStr(wz.rsOpts.ExitOnError)),
+		)
+		if wz.restoreMode() == "replace" {
+			lines = append(lines, "")
+			for _, l := range wrapText("WARNING: drop & recreate permanently deletes all current data in the target database before restoring.", w) {
+				lines = append(lines, modalDangerStyle.Render(l))
+			}
+		}
+	}
+	lines = append(lines, "", dimStyle.Render("enter run · ← back · esc cancel"))
+	return lines
+}
+
+func (m *Model) wizardFooter(w int) string {
+	var keys string
+	switch m.wiz.step {
+	case wsServer, wsDatabase, wsOperation:
+		keys = "↑↓ select · enter confirm · ← back · esc cancel"
+	case wsOptions:
+		keys = "↑↓ field · enter edit/toggle · ←→ cycle · s continue · ← back · esc cancel"
+	case wsConfirm:
+		keys = "enter run · ← back · esc cancel"
+	default:
+		keys = "esc cancel"
+	}
+	return footerStyle.Render(padLine(truncate(keys, w-2), w-2))
+}
+
+// ── file browser ─────────────────────────────────────────────────────────────
+
+func (m *Model) renderBrowser() string {
+	b := m.browser
+	innerW := max(20, m.width-8)
+	lines := []string{
+		panelTitleStyle.Render(b.title),
+		sectionTitleStyle.Render(truncateLeft(b.dir, innerW)),
+		"",
+	}
+	if b.err != "" {
+		lines = append(lines, errStyle.Render(truncate(b.err, innerW)))
+	}
+	win := max(3, m.height-12)
+	start, end := windowBounds(b.cursor, len(b.entries), win)
+	for i := start; i < end; i++ {
+		e := b.entries[i]
+		name := e.Name()
+		isDir := e.IsDir()
+		if isDir {
+			name += "/"
+		}
+		plain := truncate(name, innerW)
+		switch {
+		case i == b.cursor:
+			lines = append(lines, rowSelectedStyle.Render(padLine(plain, innerW)))
+		case isDir:
+			lines = append(lines, browserDirStyle.Render(plain))
+		default:
+			lines = append(lines, browserFileStyle.Render(plain))
+		}
+	}
+	if len(b.entries) == 0 && b.err == "" {
+		lines = append(lines, dimStyle.Render("(empty directory)"))
+	}
+	if start > 0 || end < len(b.entries) {
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("… %d/%d ↑↓", b.cursor+1, len(b.entries))))
+	}
+	keys := "↑↓ move · enter open dir / choose file · ←/backspace parent · esc cancel"
+	if b.mode == browseDir {
+		keys = "↑↓ move · enter open dir · space choose this directory · ←/backspace parent · esc cancel"
+	}
+	lines = append(lines, "", footerStyle.Render(padLine(truncate(keys, innerW-2), innerW-2)))
+	if len(lines) > m.height-2 {
+		lines = lines[:m.height-2]
+	}
+	content := strings.Join(lines, "\n")
+	return panelStyle.Width(m.width).Height(m.height).Render(content)
+}
+
+// ── running operation ────────────────────────────────────────────────────────
+
+func (m *Model) renderRun() string {
+	elapsed := time.Since(m.runStart).Round(time.Second)
+	frame := spinnerFrames[m.spinner%len(spinnerFrames)]
+	title := fmt.Sprintf("%s %s  (%s)", frame, m.runLabel, elapsed)
+	lines := []string{
+		brandStyle.Render("pgflower"),
+		"",
+		logTitleStyle.Render(truncate(title, max(10, m.width-4))),
+		"",
+	}
+	if m.streaming {
+		maxLines := max(1, m.height-9)
+		start := 0
+		if len(m.logLines) > maxLines {
+			start = len(m.logLines) - maxLines
+		}
+		for _, l := range m.logLines[start:] {
+			lines = append(lines, logLineStyle.Render(truncate(l, max(10, m.width-4))))
+		}
+	} else {
+		lines = append(lines, dimStyle.Render("working…"))
+	}
+	lines = append(lines, "", dimStyle.Render("ctrl+c quit"))
+	if len(lines) > m.height {
+		lines = lines[:m.height]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ── modals ───────────────────────────────────────────────────────────────────
+
+func (m *Model) renderModal() string {
+	var box string
+	switch m.modal {
+	case modalHelp:
+		box = m.renderHelpModal()
+	case modalError:
+		box = m.renderErrorModal()
+	case modalConfirmDelete:
+		box = m.renderConfirmDeleteModal()
+	default:
+		return ""
+	}
+	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+}
+
+func modalWidth(total int) int {
+	return max(30, min(total-10, 72))
+}
+
+func (m *Model) renderHelpModal() string {
+	w := modalWidth(m.width)
+	innerW := w - 8
+	section := func(title, body string) []string {
+		lines := []string{sectionTitleStyle.Render(title)}
+		for _, l := range wrapText(body, innerW) {
+			lines = append(lines, detailValueStyle.Render(l))
+		}
+		return append(lines, "")
+	}
+	lines := []string{
+		modalTitleStyle.Render("pgflower — Help"),
+		"",
+	}
+	lines = append(lines, section("Navigation",
+		"↑/↓ or j/k move · g/G first/last · enter open or expand · ←/h collapse or jump to parent · →/l expand")...)
+	lines = append(lines, section("Actions",
+		"w guided wizard · b backup · r restore · v verify dump · d delete dump · t test connection · o open/close SSH tunnel · a add server · ^r refresh · q quit")...)
+	lines = append(lines, section("Wizard",
+		"↑↓ select · enter confirm · ← back · esc cancel. In the options form: enter edits or toggles, ←/→ cycle enum values, s continues to the confirmation.")...)
+	lines = append(lines, section("File browser",
+		"↑↓ move · enter open a directory or choose a file · space chooses the current directory · ←/backspace goes to the parent · esc cancels.")...)
+	lines = append(lines, section("Configuration and theme",
+		"Config file: "+config.Path()+" — servers, backup_dir and the theme colors (primary, accent, warning, error, subtle, text, panel, border, cyan; each color has a fixed role). Font family and font size are settings of your terminal emulator, not of pgflower; the layout adapts to any terminal size.")...)
+	lines = append(lines, modalHintStyle.Render("enter / esc / q — close this help"))
+	content := strings.Join(lines, "\n")
+	return modalBoxStyle.Width(w).Render(content)
+}
+
+func (m *Model) renderErrorModal() string {
+	w := modalWidth(m.width)
+	innerW := w - 8
+	lines := []string{
+		modalTitleErrorStyle.Render(m.errTitle),
+		"",
+	}
+	for _, l := range wrapText(m.errText, innerW) {
+		lines = append(lines, modalValueStyle.Render(l))
+	}
+	lines = append(lines, "", modalHintStyle.Render("enter / esc — close"))
+	content := strings.Join(lines, "\n")
+	return modalErrorStyle.Width(w).Render(content)
+}
+
+func (m *Model) renderConfirmDeleteModal() string {
+	w := modalWidth(m.width)
+	innerW := w - 8
+	lines := []string{
+		modalTitleWarnStyle.Render("Delete backup file?"),
+		"",
+		modalLabelStyle.Render("File: ") + modalValueStyle.Render(truncate(m.delName, innerW-6)),
+		modalLabelStyle.Render("Path: ") + dimStyle.Render(truncateLeft(m.delPath, innerW-6)),
+		"",
+		modalDangerStyle.Render("This cannot be undone."),
+		"",
+		modalHintStyle.Render("y / enter — delete      n / esc — cancel"),
+	}
+	content := strings.Join(lines, "\n")
+	return modalWarnStyle.Width(w).Render(content)
 }

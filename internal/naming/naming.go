@@ -1,5 +1,5 @@
 // Package naming builds and remembers dump file names. State lives in
-// ~/.pgflow.json: a per-folder prefix, a per-database naming template, and a
+// ~/.pgflower-naming.json: a per-folder prefix, a per-database naming template, and a
 // per-database sequence counter. The template (tokens {db} {date} {time}
 // {datetime} {seq} {prefix}) lets each database standardize how its dumps are
 // named, with an optional auto-incrementing {seq}.
@@ -25,7 +25,7 @@ var mu sync.Mutex
 
 func path() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".pgflow.json")
+	return filepath.Join(home, ".pgflower-naming.json")
 }
 
 func load() store {
@@ -43,7 +43,7 @@ func load() store {
 		// hand, etc.). Move it aside so the next save() does not silently
 		// overwrite a recoverable snapshot, and start from defaults.
 		_ = os.Rename(path(), path()+".corrupt."+time.Now().Format("20060102_150405"))
-		fmt.Fprintln(os.Stderr, "pgflow: ~/.pgflow.json estaba corrupto, lo moví a un .corrupt.* y arranco con defaults:", uerr)
+		fmt.Fprintln(os.Stderr, "pgflower: naming state file was corrupt; moved it aside to a .corrupt.* file and started from defaults:", uerr)
 		s = store{
 			Prefixes:  map[string]string{},
 			Templates: map[string]string{},
@@ -62,7 +62,7 @@ func load() store {
 	return s
 }
 
-// save writes ~/.pgflow.json atomically (write to .tmp + rename) with mode
+// save writes ~/.pgflower-naming.json atomically (write to .tmp + rename) with mode
 // 0600. Atomicity matters because a crash mid-write would otherwise corrupt
 // the user's entire naming state; the mode matters because the file
 // contains the list of databases the user backs up — information that is
@@ -205,7 +205,7 @@ func Sanitize(s string) string {
 // isWindowsReserved reports whether base is a Windows device name
 // (case-insensitive). The trailing extension, if any, is ignored; we only
 // check the stem, which is enough to disambiguate "CON.dump" from
-// "console" in pgflow's use.
+// "console" in pgflower's use.
 func isWindowsReserved(base string) bool {
 	switch strings.ToUpper(base) {
 	case "CON", "PRN", "AUX", "NUL",

@@ -1,15 +1,19 @@
-// Package config loads and persists pgflow connection settings.
+// Package config loads and persists pgflower settings.
 //
-// The on-disk format is the same shell KEY="value" file the original bash
-// version used (~/.pgflow.conf), so existing setups keep working.
+// Settings live in ~/.pgflower.json (JSON, mode 0600): the list of known
+// PostgreSQL servers, the backup directory, and the UI theme (one color per
+// role). A missing file yields the built-in defaults; a corrupt file is
+// moved aside instead of being silently overwritten.
 package config
 
 import (
-	"bufio"
+	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Conn is a PostgreSQL connection target.
@@ -20,22 +24,159 @@ type Conn struct {
 	Pass string
 }
 
-// Config is the full pgflow configuration.
-type Config struct {
-	Local Conn
-	Prod  Conn
-
-	// ProdSSH is the ~/.ssh/config alias (with a LocalForward) used to open
-	// the tunnel to production.
-	ProdSSH string
-
-	BackupDir string
+// Server is one named entry in the server tree. A server is defined either
+// by a libpq URI (postgres://user:pass@host:port/db) or by individual
+// fields. When SSHAlias is set, the connection goes through an SSH tunnel
+// opened with that ~/.ssh/config alias (which must carry its own
+// LocalForward); Host/Port then describe the tunnel's local end.
+type Server struct {
+	Name     string `json:"name"`
+	URI      string `json:"uri,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Port     string `json:"port,omitempty"`
+	User     string `json:"user,omitempty"`
+	Pass     string `json:"password,omitempty"`
+	SSHAlias string `json:"ssh_alias,omitempty"`
 }
 
-// Path returns the config file location (~/.pgflow.conf).
+// Conn resolves the effective connection parameters for the server,
+// applying the usual defaults (localhost, 5432, postgres) to empty fields.
+func (s Server) Conn() (Conn, error) {
+	if s.URI != "" {
+		return ParseURI(s.URI)
+	}
+	c := Conn{Host: s.Host, Port: s.Port, User: s.User, Pass: s.Pass}
+	c.SetDefaults()
+	return c, nil
+}
+
+// SetDefaults fills empty connection fields with the usual defaults.
+func (c *Conn) SetDefaults() {
+	if c.Host == "" {
+		c.Host = "localhost"
+	}
+	if c.Port == "" {
+		c.Port = "5432"
+	}
+	if c.User == "" {
+		c.User = "postgres"
+	}
+}
+
+// Label returns a short human-readable description of the server target
+// (host:port), used in the tree and pickers.
+func (s Server) Label() string {
+	c, err := s.Conn()
+	if err != nil {
+		return s.Name
+	}
+	return c.Host + ":" + c.Port
+}
+
+// ParseURI parses a libpq connection URI of the form
+// postgres://user:password@host:port/dbname (the postgresql:// scheme is
+// also accepted). Missing parts fall back to the usual defaults. Any query
+// parameters and the database path are parsed but not used by pgflower,
+// which always names the database explicitly.
+func ParseURI(uri string) (Conn, error) {
+	var c Conn
+	uri = strings.TrimSpace(uri)
+	if uri == "" {
+		return c, fmt.Errorf("empty connection URI")
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		return c, fmt.Errorf("invalid connection URI: %v", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return c, fmt.Errorf("invalid URI scheme %q (expected postgres:// or postgresql://)", u.Scheme)
+	}
+	if h := u.Hostname(); h != "" {
+		c.Host = h
+	}
+	if p := u.Port(); p != "" {
+		c.Port = p
+	}
+	if u.User != nil {
+		c.User = u.User.Username()
+		if pw, ok := u.User.Password(); ok {
+			c.Pass = pw
+		}
+	}
+	c.SetDefaults()
+	return c, nil
+}
+
+// Theme holds the UI colors, one per role. Fields left empty in the config
+// file fall back to the built-in defaults when the theme is applied.
+//
+// Font family and font size are intentionally NOT part of the theme: a
+// terminal UI cannot change its own font — that is a setting of the
+// terminal emulator (Windows Terminal, iTerm2, GNOME Terminal, ...).
+type Theme struct {
+	Primary string `json:"primary"` // selection highlight, brand
+	Accent  string `json:"accent"`  // OK status, panel titles
+	Warning string `json:"warning"` // caution
+	Error   string `json:"error"`   // errors, destructive actions
+	Subtle  string `json:"subtle"`  // labels, hints, dimmed text
+	Text    string `json:"text"`    // normal foreground
+	Panel   string `json:"panel"`   // header/footer bar background
+	Border  string `json:"border"`  // panel borders
+	Cyan    string `json:"cyan"`    // sizes, values, section titles
+}
+
+// DefaultTheme returns the built-in palette (Catppuccin Mocha + Charm
+// purple, inherited from the upstream project).
+func DefaultTheme() Theme {
+	return Theme{
+		Primary: "#7D56F4",
+		Accent:  "#04B575",
+		Warning: "#F9E2AF",
+		Error:   "#F38BA8",
+		Subtle:  "#6C7086",
+		Text:    "#CDD6F4",
+		Panel:   "#181825",
+		Border:  "#313244",
+		Cyan:    "#89DCEB",
+	}
+}
+
+// withDefaults returns the theme with any empty field replaced by the
+// built-in default for that role.
+func (t Theme) withDefaults() Theme {
+	d := DefaultTheme()
+	for _, f := range []struct {
+		v *string
+		d string
+	}{
+		{&t.Primary, d.Primary},
+		{&t.Accent, d.Accent},
+		{&t.Warning, d.Warning},
+		{&t.Error, d.Error},
+		{&t.Subtle, d.Subtle},
+		{&t.Text, d.Text},
+		{&t.Panel, d.Panel},
+		{&t.Border, d.Border},
+		{&t.Cyan, d.Cyan},
+	} {
+		if *f.v == "" {
+			*f.v = f.d
+		}
+	}
+	return t
+}
+
+// Config is the full pgflower configuration.
+type Config struct {
+	Servers   []Server `json:"servers"`
+	BackupDir string   `json:"backup_dir"`
+	Theme     Theme    `json:"theme"`
+}
+
+// Path returns the config file location (~/.pgflower.json).
 func Path() string {
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".pgflow.conf")
+	return filepath.Join(home, ".pgflower.json")
 }
 
 // LogDir is where per-operation logs are written.
@@ -43,152 +184,79 @@ func (c *Config) LogDir() string {
 	return filepath.Join(c.BackupDir, "logs")
 }
 
-// Default returns the built-in defaults (matching the bash script).
+// Default returns the built-in defaults: one local server, a backup
+// directory under the home directory, and the default theme.
 func Default() *Config {
 	home, _ := os.UserHomeDir()
 	return &Config{
-		Local:     Conn{Host: "localhost", Port: "5432", User: "postgres"},
-		Prod:      Conn{Host: "localhost", Port: "5433", User: "postgres"},
-		BackupDir: filepath.Join(home, "pgflow-backups"),
+		Servers: []Server{
+			{Name: "local", Host: "localhost", Port: "5432", User: "postgres"},
+		},
+		BackupDir: filepath.Join(home, "pgflower-backups"),
+		Theme:     DefaultTheme(),
 	}
 }
 
-// Load reads ~/.pgflow.conf layered over the defaults. A missing file just
-// yields the defaults.
-//
-// Legacy fields that are no longer used (PGFLOW_PROD_REMOTE_PORT,
-// PGFLOW_MIN_DISK_MB) are still recognized as keys so a stale config from
-// an older version does not break; they are simply ignored.
+// Load reads ~/.pgflower.json layered over the defaults. A missing file
+// just yields the defaults. A corrupt file is moved aside (kept for
+// recovery) and defaults are used, so a bad edit never destroys the
+// previous configuration.
 func Load() *Config {
 	c := Default()
-
-	f, err := os.Open(Path())
+	data, err := os.ReadFile(Path())
 	if err != nil {
 		return c
 	}
-	defer f.Close()
-
-	vals := map[string]string{}
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq < 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:eq])
-		vals[key] = stripValue(line[eq+1:])
+	if uerr := json.Unmarshal(data, c); uerr != nil {
+		_ = os.Rename(Path(), Path()+".corrupt."+time.Now().Format("20060102_150405"))
+		fmt.Fprintln(os.Stderr, "pgflower: config file was corrupt; moved it aside to a .corrupt.* file and started from defaults:", uerr)
+		return Default()
 	}
-
-	set := func(key string, dst *string) {
-		if v, ok := vals[key]; ok {
-			*dst = v
-		}
+	c.BackupDir = ExpandHome(c.BackupDir)
+	if len(c.Servers) == 0 {
+		c.Servers = Default().Servers
 	}
-	set("PGFLOW_LOCAL_HOST", &c.Local.Host)
-	set("PGFLOW_LOCAL_PORT", &c.Local.Port)
-	set("PGFLOW_LOCAL_USER", &c.Local.User)
-	set("PGFLOW_LOCAL_PASS", &c.Local.Pass)
-	set("PGFLOW_PROD_SSH", &c.ProdSSH)
-	set("PGFLOW_PROD_HOST", &c.Prod.Host)
-	set("PGFLOW_PROD_PORT", &c.Prod.Port)
-	set("PGFLOW_PROD_USER", &c.Prod.User)
-	set("PGFLOW_PROD_PASS", &c.Prod.Pass)
-	set("PGFLOW_BACKUP_DIR", &c.BackupDir)
-
-	c.BackupDir = expandHome(c.BackupDir)
+	c.Theme = c.Theme.withDefaults()
 	return c
 }
 
-// Save writes the config back to ~/.pgflow.conf (mode 0600), in the same
-// shell format the bash version used. Values are escaped to be safe in a
-// double-quoted shell context: a backslash or double-quote in a password
-// (or any other field) is preserved through a Save/Load round-trip and
-// cannot be used to break out of the quote or to forge a new line.
-//
-// Empty values still get a blank pair of quotes so the file is uniform.
+// Save writes the config atomically (tmp file + rename) with mode 0600.
+// Atomicity matters because a crash mid-write would otherwise corrupt the
+// whole configuration; the mode matters because the file contains database
+// passwords.
 func (c *Config) Save() error {
-	esc := func(v string) string {
-		// Escape backslash first, then double-quote. Newlines and null bytes
-		// are rejected outright (they would break the line-based format and
-		// the user almost certainly didn't mean to put them in a config
-		// value).
-		if strings.ContainsAny(v, "\n\r\x00") {
-			return "" // caller will fall through to the empty-value case
-		}
-		s := strings.ReplaceAll(v, `\`, `\\`)
-		s = strings.ReplaceAll(s, `"`, `\"`)
-		return s
-	}
-	content := fmt.Sprintf(`# pgflow — conexiones (gestionado por pgflow)
-PGFLOW_LOCAL_HOST="%s"
-PGFLOW_LOCAL_PORT="%s"
-PGFLOW_LOCAL_USER="%s"
-PGFLOW_LOCAL_PASS="%s"
-PGFLOW_PROD_SSH="%s"
-PGFLOW_PROD_HOST="%s"
-PGFLOW_PROD_PORT="%s"
-PGFLOW_PROD_USER="%s"
-PGFLOW_PROD_PASS="%s"
-PGFLOW_BACKUP_DIR="%s"
-`,
-		esc(c.Local.Host), esc(c.Local.Port), esc(c.Local.User), esc(c.Local.Pass),
-		esc(c.ProdSSH), esc(c.Prod.Host), esc(c.Prod.Port),
-		esc(c.Prod.User), esc(c.Prod.Pass), esc(c.BackupDir))
-	if err := os.WriteFile(Path(), []byte(content), 0o600); err != nil {
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
 		return err
 	}
-	// Defensive: re-apply the mode in case the file pre-existed with looser
-	// permissions (legacy install from the bash version, manual chmod, etc.).
-	// Best effort — if the file no longer exists this just errors and we move on.
+	tmp := Path() + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, Path()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	_ = os.Chmod(Path(), 0o600)
 	return nil
 }
 
-// stripValue removes surrounding quotes and any trailing inline # comment.
-// Backslash escapes (\" \\) inside a double-quoted value are reversed so a
-// Save/Load round-trip is faithful even when the value contains characters
-// that would otherwise break the shell format.
-func stripValue(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && s[0] == '"' {
-		// Find the matching closing quote, skipping over escaped quotes (\").
-		raw := s[1:]
-		var b strings.Builder
-		for i := 0; i < len(raw); i++ {
-			c := raw[i]
-			if c == '\\' && i+1 < len(raw) {
-				next := raw[i+1]
-				if next == '"' || next == '\\' {
-					b.WriteByte(next)
-					i++
-					continue
-				}
-			}
-			if c == '"' {
-				return b.String()
-			}
-			b.WriteByte(c)
-		}
-		return b.String()
-	}
-	if len(s) >= 2 && s[0] == '\'' {
-		// Single-quoted values: no escapes (matches shell semantics).
-		if end := strings.IndexByte(s[1:], '\''); end >= 0 {
-			return s[1 : 1+end]
+// AddServer appends a server, or replaces the existing entry with the same
+// name, and persists the config.
+func (c *Config) AddServer(s Server) error {
+	for i, e := range c.Servers {
+		if e.Name == s.Name {
+			c.Servers[i] = s
+			return c.Save()
 		}
 	}
-	if h := strings.IndexByte(s, '#'); h >= 0 {
-		s = strings.TrimSpace(s[:h])
-	}
-	return s
+	c.Servers = append(c.Servers, s)
+	return c.Save()
 }
 
-// expandHome expands ${HOME}, $HOME and a leading ~ in a path.
-func expandHome(p string) string {
+// ExpandHome expands ${HOME}, $HOME and a leading ~ (or ~\ on Windows) in a
+// path.
+func ExpandHome(p string) string {
 	home, _ := os.UserHomeDir()
 	p = strings.ReplaceAll(p, "${HOME}", home)
 	p = strings.ReplaceAll(p, "$HOME", home)
@@ -196,6 +264,8 @@ func expandHome(p string) string {
 	case p == "~":
 		p = home
 	case strings.HasPrefix(p, "~/"):
+		p = filepath.Join(home, p[2:])
+	case strings.HasPrefix(p, `~\`):
 		p = filepath.Join(home, p[2:])
 	}
 	return p

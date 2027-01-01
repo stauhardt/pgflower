@@ -1,4 +1,4 @@
-module github.com/ander0code/pgflow
+module github.com/stauhardt/pgflower
 
 go 1.25.0
 
